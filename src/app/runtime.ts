@@ -48,6 +48,12 @@ import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { deliveryTools, type DeliveryToolsHost } from './tools/delivery.ts'
+import { MissionStore } from '../mission/store.ts'
+import type { MissionStoreApi } from '../mission/contracts.ts'
+import { CardProjector } from '../experience/projector.ts'
+import { CardService, MissionTargets } from '../orchestrator/card-service.ts'
+import { LarkCardChannel } from '../orchestrator/lark-card.ts'
+import { missionStatusTool, missionTools, type MissionToolsHost } from '../orchestrator/mission-tools.ts'
 
 // Source plugins interact with aiws-next exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -84,6 +90,7 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost & DeliveryToolsHost
+  private readonly missionHost?: MissionToolsHost
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void, private readonly desktopMode?: () => DesktopModeView) {
@@ -95,6 +102,7 @@ export class Runtime extends Service implements SourceHost {
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }
     let opened: Store | undefined
+    let openedMission: MissionStoreApi | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('aiws-next: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
@@ -109,6 +117,16 @@ export class Runtime extends Service implements SourceHost {
         : store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       if (workspaceMode(executorSettings) !== 'current') store.set(KV.runtime.masterId, masterId)
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
+      try {
+        openedMission = new MissionStore(join(machine.stateDir, 'mission.db'))
+        const targets = new MissionTargets()
+        const cards = new CardService(openedMission, new CardProjector(), target => new LarkCardChannel(commands, target.botId), targets)
+        this.missionHost = { store: openedMission, targets, cards }
+      } catch (error) {
+        try { openedMission?.close() } catch { /* Preserve the initialization error. */ }
+        openedMission = undefined
+        ctx.logger.warn('aiws-next mission tools unavailable: %s', String(error))
+      }
       const board = this.board
       const effects = this.effects = new Effects(store, board)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
@@ -130,7 +148,12 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime, enterprisePilot: machine.managed?.enterprisePilot, pilotMandateAllowed,
         closing: () => this.closing(), environment, workRefusal: id => this.executor.workRefusal(id),
-        tools: (agent, ticket) => ticket ? [...executorTools(this.toolHost, ticket), ...deliveryTools(this.toolHost, ticket)] : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket) => {
+          const missionHost = this.missionHost
+          return ticket
+            ? [...executorTools(this.toolHost, ticket), ...deliveryTools(this.toolHost, ticket), ...(missionHost ? missionTools(missionHost, ticket) : [])]
+            : [...mainTools(this.toolHost, agent), ...(missionHost ? [missionStatusTool(missionHost)] : [])]
+        } })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, enterprisePilot: machine.managed?.enterprisePilot, requestPass: () => { this.passes.request() } })
@@ -177,6 +200,7 @@ export class Runtime extends Service implements SourceHost {
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
+      try { openedMission?.close() } catch { /* The primary initialization failure remains authoritative. */ }
       try { opened?.close() } finally { release() }
       throw error
     }
@@ -273,6 +297,7 @@ export class Runtime extends Service implements SourceHost {
     } finally {
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.
       this.setup.restore()
+      try { this.missionHost?.store.close() } catch (error) { this.ctx.logger.warn('aiws-next could not close mission store: %s', String(error)) }
       try { this.store.close() } finally {
         const unreleased = (error: unknown) => { this.ctx.logger.warn('aiws-next could not release its state directory lock: %s',
           String(error)) }

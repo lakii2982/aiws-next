@@ -72,7 +72,8 @@ const WEB_TOOLS = ['web_search', 'web_fetch']
 const DELEGATION_TOOLS = ['subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
   'subagent_claude_code', 'subagent_codex', 'subagent_kimi', 'subagent_opencode', 'fleet', 'fleet_status']
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill',
-  ...WEB_TOOLS, 'skill', 'todo_write', ...DELEGATION_TOOLS]
+  ...WEB_TOOLS, 'skill', 'todo_write', ...DELEGATION_TOOLS,
+  'mission_start', 'mission_step', 'mission_delegate', 'mission_finish', 'mission_status']
 const PILOT_EXCLUDED_TOOLS = new Set([...WEB_TOOLS, ...DELEGATION_TOOLS])
 const REVOKED_TICKET_TOOLS = new Set(['orchestrator_report', 'job_kill', 'job_output', 'job_list'])
 function canReconcileRevokedTicket(name: string, input: unknown): boolean {
@@ -260,12 +261,16 @@ export class Sessions {
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
+    const tools = host.tools(agent, ticket)
     // Disable variable interpolation so literal ${{ ... }} expressions in team prompts are preserved.
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'aiws-next-policy', order: 9999, interpolate: false, text: context => {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      const prompt = `[aiws-next prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      const missionGuidance = !master && tools.some(tool => tool.name === 'mission_start')
+        ? '\n\n多步骤工作先用 mission_start 登记使命并拆解，每完成一步用 mission_step 更新；全部完成后 mission_finish。'
+        : ''
+      const prompt = `[aiws-next prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}${missionGuidance}`
       return host.enterprisePilot ? `${prompt}\n\n${PILOT_SCOPE}` : prompt
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
@@ -279,7 +284,7 @@ export class Sessions {
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding)
-    for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+    for (const tool of tools) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
       binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
