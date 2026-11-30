@@ -6,7 +6,7 @@ import { errorText } from './text.ts'
 
 interface Candidate { profile: string; appId: string; brand: string; account?: string; name?: string }
 interface Session { id: string; profile: string; status: 'waiting' | 'ready' | 'failed'; url?: string; image?: string; error?: string }
-const registrationKey = 'dsh-superagent/feishu-registration'
+const registrationKey = 'aiws-next/feishu-registration'
 type Request = <T>(path: string, body?: unknown, method?: string) => Promise<T>
 export function FeishuAccountPicker({ request, bots, editing, busy, tr, connect, cancel, retryOriginal }: {
   request: Request; bots: ManagerBotView[]; editing: string; busy: boolean

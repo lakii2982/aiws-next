@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 
 export type PanelMode = 'standalone' | 'manager'
 interface LiveMode { mode: PanelMode; desktopMultiRepository?: boolean; modeSwitchBlocked?: string; modeSwitchError?: string }
-const MODE_CHANGED = 'dsh-superagent:mode-changed'
+const MODE_CHANGED = 'aiws-next:mode-changed'
 
 async function readMode(signal: AbortSignal): Promise<LiveMode | undefined> {
   const response = await fetch('/orchestrator/mode', { signal, cache: 'no-store' })

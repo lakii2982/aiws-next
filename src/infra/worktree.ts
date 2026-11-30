@@ -13,7 +13,7 @@ import type { WorktreeScene } from '../core/model.ts'
 import { runAsWorker } from './environment.ts'
 
 /** Product prefix of every ticket branch, which also marks the branches this module owns. */
-export const WORKTREE_BRANCH_PREFIX = 'dsh-superagent/'
+export const WORKTREE_BRANCH_PREFIX = 'aiws-next/'
 /** Time limits for the Git commands preparation and cleanup run. */
 const GIT_TIMEOUT_MS = 60_000, FETCH_TIMEOUT_MS = 5 * 60_000, CLONE_TIMEOUT_MS = 10 * 60_000
 /** Thrown when the scene on disk does not match the recorded one; the scene is left untouched. */

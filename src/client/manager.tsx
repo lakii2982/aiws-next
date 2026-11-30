@@ -40,7 +40,7 @@ const HOLD_TEXT: Record<string, [string, string]> = {
   'repository-disabled': ['原仓库已停用，消息保留', 'original repository disabled; message kept'],
   'thread-reassigned': ['话题已归属其他仓库，消息保留', 'topic moved to another repository; message kept'],
 }
-const MANAGER_KEY = 'dsh-superagent/manager/route'
+const MANAGER_KEY = 'aiws-next/manager/route'
 const MANAGER_LABEL: Record<ManagerArea, DshSuperagentKey> = {
   repositories: 'manager.manageRepositories', deliveries: 'manager.deliveries', bindings: 'manager.bindings', feishu: 'manager.bot',
 }

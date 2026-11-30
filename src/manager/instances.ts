@@ -67,7 +67,7 @@ async function recordBundle(file: string, value: BundleLink): Promise<void> {
 /** Refresh only this owned profile's package link, without rewriting its patch or opening its application database. */
 async function ensureBundle(profileDirectory: string, repository: Repository, env: NodeJS.ProcessEnv, offline: boolean): Promise<void> {
   const root = await realpath(packageRoot())
-  const installed = join(profileDirectory, 'node_modules', 'dsh-superagent')
+  const installed = join(profileDirectory, 'node_modules', 'aiws-next')
   const marker = join(profileDirectory, '.superagent-bundle.json')
   const previous = await readFile(marker, 'utf8').catch(cause => { if (missing(cause)) return undefined; throw cause })
   let recorded: BundleLink | undefined
@@ -133,9 +133,9 @@ export async function provision(repository: Repository, directory: string, manag
   await ensureBundle(profileDirectory, repository, env, enterprisePilot)
   const rows = [
     { id: 'webserver', config: { host: '127.0.0.1', port: repository.port } },
-    { id: 'dsh-superagent', config: { stateDir, mode: 'standalone', managed: { repositoryId: repository.id, url: managerOrigin, token: repository.token,
+    { id: 'aiws-next', config: { stateDir, mode: 'standalone', managed: { repositoryId: repository.id, url: managerOrigin, token: repository.token,
       ...(enterprisePilot ? { enterprisePilot } : {}) } } },
-    { id: 'dsh-superagent-feishu', disabled: false },
+    { id: 'aiws-next-feishu', disabled: false },
   ]
   // JSON is valid YAML. DSH's patch file accepts the same row sequence as the documented YAML example.
   await writeFile(join(profileDirectory, 'cordis.patch.yml'), JSON.stringify(rows, null, 2), { mode: 0o600 })

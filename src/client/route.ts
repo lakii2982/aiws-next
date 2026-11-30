@@ -23,8 +23,8 @@ export type Route = RepoRoute | { page: 'manager'; id?: undefined; query: { area
 export const repositoryEditorRoute = (id: string): Route => ({ page: 'manager', query: { area: 'repositories', editRepositoryId: id } })
 export const HOME: Route = { page: 'overview' }
 export const MANAGER_HOME: Route = { page: 'manager', query: { area: 'repositories' } }
-export const MANAGER_ROUTE_KEY = 'dsh-superagent/manager/route'
-export const MANAGER_NAV_EVENT = 'dsh-superagent:manager-navigate'
+export const MANAGER_ROUTE_KEY = 'aiws-next/manager/route'
+export const MANAGER_NAV_EVENT = 'aiws-next:manager-navigate'
 /** A Plugin Manager shortcut works both when the panel is mounted and when the host mounts it next. */
 export function openManagerArea(area: ManagerArea): void {
   const route: Route = { page: 'manager', query: { area } }
@@ -72,7 +72,7 @@ export function parseRoute(value: unknown): Route | undefined {
   }
 }
 
-const ROUTE_KEY = 'dsh-superagent/route'
+const ROUTE_KEY = 'aiws-next/route'
 export interface Location { route: Route; stack: Route[]; group?: SettingsGroup | undefined }
 export const lastSettingsGroup = ({ route, group }: Location): SettingsGroup => route.page === 'settings' ? route.query.group
   : group ?? 'source'

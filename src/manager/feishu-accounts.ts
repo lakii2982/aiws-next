@@ -15,7 +15,7 @@ function lark(stateDir: string) {
   try { return executable(process.env.DSH_SUPERAGENT_LARK_CLI || 'lark-cli', process.env.PATH ?? '', workerBin(stateDir)) }
   catch { throw new Error('管理服务未检测到飞书 CLI。请在运行 DSH 的主机安装飞书 CLI，然后点击重新发现。') }
 }
-export const botFacade = () => join(dirname(createRequire(import.meta.url).resolve('dsh-superagent/package.json')), 'scripts/lark-bot')
+export const botFacade = () => join(dirname(createRequire(import.meta.url).resolve('aiws-next/package.json')), 'scripts/lark-bot')
 const profileSchema = z.object({ name: z.string().min(1), appId: z.string().regex(/^cli_[A-Za-z0-9]+$/),
   brand: z.enum(['feishu', 'lark']).default('feishu'), user: z.string().nullish() })
 export async function profiles(stateDir: string, signal: AbortSignal) {

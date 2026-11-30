@@ -457,7 +457,7 @@ export class Manager {
       if (!url.pathname.startsWith('/orchestrator/manager/')) { json(res, 404, { error: 'Unknown manager operation' }); return }
       if (this.operatorAuthorized && !this.operatorAuthorized(req.headers.authorization)) {
         json(res, 401, { code: OPERATOR_AUTH_REQUIRED, error: 'Manager operator credentials are required' },
-          { 'www-authenticate': 'Bearer realm="dsh-superagent-manager"' })
+          { 'www-authenticate': 'Bearer realm="aiws-next-manager"' })
         return
       }
       // The browser sees one panel: a managed repository's own API is forwarded with the credential the manager keeps.

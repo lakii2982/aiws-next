@@ -17,7 +17,7 @@ const ManagedConfig: s<ManagedRepositoryConfig | null> = s.union([s.object({
   enterprisePilot: s.boolean(),
 }), s.const(null)]).default(null)
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
-/** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
+/** Plugin configuration of the aiws-next entry. Volatile fields apply without a restart because aiws-next reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   mode: s.union(['standalone', 'manager']).default('standalone'),
   desktopMultiRepository: s.boolean().default(false)
@@ -59,7 +59,7 @@ const MOVED: Record<string, string> = {
 /** Read machine settings and reject unknown configuration keys (naming where deprecated keys moved). */
 export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
-  if (unknown.length) throw new Error(`dsh-superagent configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
+  if (unknown.length) throw new Error(`aiws-next configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, managed } = config
   const machine = { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
   if (!managed) return machine

@@ -206,7 +206,7 @@ export function probeAgents(options: AgentProbeOptions = {}): AgentProbe[] {
     if (!constrained) {
       return { kind, available: false,
         detail: `This host cannot constrain ${kind}'s file access (no ${tool?.name ?? 'sandbox tool'} is available), so the CLI could read and write outside the ticket's workspace.`,
-        repair: `Install ${tool?.name ?? 'a sandbox tool that can constrain file access'} or run dsh-superagent on a host that provides one.` }
+        repair: `Install ${tool?.name ?? 'a sandbox tool that can constrain file access'} or run aiws-next on a host that provides one.` }
     }
     // The boundary each CLI actually gets: Codex's own sandbox keeps its writes in the workspace; Claude gets plan or
     // acceptEdits, this run's private home, and the credential-stripped environment.
@@ -417,7 +417,7 @@ export function agentRunsOf(store: Store, ticketId: string): AgentRun[] {
 export interface AgentRunsHost {
   readonly subprocess: SubprocessRuntime
   readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'tickets'>
-  /** Aborted when dsh-superagent stops, ending every run. */
+  /** Aborted when aiws-next stops, ending every run. */
   readonly lifetime: AbortSignal
   /** Whether `assignmentId` still runs `ticketId`, which decides whether a finished run's note may be delivered. */
   running(ticketId: string, assignmentId: string): boolean
@@ -466,7 +466,7 @@ export class AgentRuns implements AgentDelegation {
     this.reconcile()
     // A host stop ends every run with its worker: the process dies with the host anyway, so record it as stopped rather than
     // leaving a `running` record behind for the next start to reconcile.
-    const abort = () => { void this.shutdown('dsh-superagent stopped') }
+    const abort = () => { void this.shutdown('aiws-next stopped') }
     if (this.host.lifetime.aborted) abort()
     else this.host.lifetime.addEventListener('abort', abort, { once: true })
   }
@@ -567,7 +567,7 @@ export class AgentRuns implements AgentDelegation {
       const refusal = this.host.writeRefusal?.(stored.id)
       if (refusal) throw new Error(refusal)
     }
-    if (this.host.lifetime.aborted) throw new Error('dsh-superagent is stopping; the agent run was not started.')
+    if (this.host.lifetime.aborted) throw new Error('aiws-next is stopping; the agent run was not started.')
     const probe = this.probes.find(entry => entry.kind === request.agent)
     if (probe && !probe.available) {
       // An unavailable agent is refused for reading too: §4.3 says a host that cannot constrain it reports that, not runs it.
@@ -676,7 +676,7 @@ export class AgentRuns implements AgentDelegation {
       for (const id of this.index(ticket.id)) {
         const run = this.host.store.get(KV.executor.agentRun(ticket.id, id))
         if (run?.status !== 'running') continue
-        this.write({ ...run, status: 'interrupted', endedAt: now(), error: 'dsh-superagent restarted while this run was running.' })
+        this.write({ ...run, status: 'interrupted', endedAt: now(), error: 'aiws-next restarted while this run was running.' })
       }
     }
   }

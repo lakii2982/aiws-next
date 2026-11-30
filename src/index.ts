@@ -13,7 +13,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-export const name = 'dsh-superagent'
+export const name = 'aiws-next'
 export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
 export { Config }
 export async function apply(ctx: Context, config: DeploymentConfig): Promise<void> {
@@ -22,15 +22,15 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const desktopRequested = desktopAvailable && config.desktopMultiRepository.get()
   // The management panel provides its own settings UI in either mode.
   ctx.inject(['settings'], child => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
-  // Volatile limits update in place without a restart; account changes restart dsh-superagent. DSH's settings service stops
-  // serving this entry while dsh-superagent restarts and rereads it only on a configuration write, so trigger `describe()`
+  // Volatile limits update in place without a restart; account changes restart aiws-next. DSH's settings service stops
+  // serving this entry while aiws-next restarts and rereads it only on a configuration write, so trigger `describe()`
   // after restart to keep open configuration forms editable without a page reload.
   // TODO: drop the read once DSH's settings service rereads an entry whose plugin becomes active again.
   const restart = async (): Promise<void> => {
     await ctx.fiber.restart()
     ctx.get('settings')?.describe()
   }
-  const reportRestartError = (error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) }
+  const reportRestartError = (error: unknown) => { ctx.logger.error('aiws-next restart failed: %s', String(error)) }
   let modeSwitchError: string | undefined
   const status = (active: boolean, blocked: () => DesktopModeView['modeSwitchBlocked']): DesktopModeView => ({
     desktopMultiRepository: active, modeSwitchBlocked: blocked(), modeSwitchError,
@@ -91,7 +91,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
       if (!desktopRequested) throw error
       // Let the previous local workspace keep working if the independent manager cannot open.
       modeSwitchError = error instanceof Error ? error.message : String(error)
-      ctx.logger.warn('dsh-superagent could not activate its enterprise workspace: %s', modeSwitchError)
+      ctx.logger.warn('aiws-next could not activate its enterprise workspace: %s', modeSwitchError)
     }
   }
   const standaloneStatus = desktopAvailable ? () => status(false, () => runtime.executor.activeCount() ? 'standalone_busy' : undefined) : undefined
@@ -100,7 +100,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   await runtime.ready
   installModeSwitch(false, () => runtime.executor.activeCount() === 0)
   if (desktopRequested) setTimeout(() => void resetRequestedMode(false).catch(reportRestartError), 0).unref()
-  ctx.logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
+  ctx.logger.info(runtime.configured() ? 'aiws-next ready; the Superagent sidebar entry opens the management panel' : `aiws-next is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)
 }
 export type { Deployment, DeploymentConfig } from './deployment.ts'
 export * from './core/index.ts'
