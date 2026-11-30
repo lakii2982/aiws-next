@@ -18,7 +18,7 @@ const remote = 'c'.repeat(40)
 let directory: string
 let store: Store
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-delivery-'))
+  directory = mkdtempSync(join(tmpdir(), 'aiws-next-delivery-'))
   store = new Store(join(directory, 'orchestrator.sqlite'))
   store.saveSettings(SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_a', name: 'Alice' }] },
     github: { allowed: [{ id: 'agent' }] } } } }))

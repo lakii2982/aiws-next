@@ -24,7 +24,7 @@ async function fixture(t) {
   const repo = path.join(home, 'manager', 'repositories', repositoryId);
   await fs.mkdir(bundle, { recursive: true, mode: 0o700 });
   await fs.mkdir(path.join(repo, 'dsh-home'), { recursive: true, mode: 0o700 });
-  await fs.writeFile(path.join(bundle, 'package.json'), '{"name":"dsh-superagent"}', { mode: 0o600 });
+  await fs.writeFile(path.join(bundle, 'package.json'), '{"name":"aiws-next"}', { mode: 0o600 });
   await fs.symlink(path.resolve(source, '../../node_modules'), path.join(bundle, 'node_modules'), 'dir');
   // Stub only the loopback occupancy probe: this suite never binds ports or touches a live DSH instance.
   const networkShim = path.join(root, 'network-shim.mjs');

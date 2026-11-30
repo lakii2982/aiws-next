@@ -21,7 +21,7 @@ const TEXT = {
   repositoryPathHint: ['选择监听仓库的本地根目录；保存时检查远端。', 'Use the local root of the watched repository; its remote is checked on save.'],
   workspaceSerial: ['实际并发为 1，人工追问也会排队。新工单遇到已有修改会等待你处理，不会自动清理文件。', 'Effective concurrency is 1, including human follow-ups. Existing changes block a new ticket without changing files.'],
   // Shared
-  title: ['Superagent', 'Superagent'],
+  title: ['AIWS NEXT', 'AIWS NEXT'],
   close: ['关闭', 'Close'],
   cancel: ['取消', 'Cancel'],
   confirm: ['确定', 'Confirm'],
@@ -127,7 +127,7 @@ const TEXT = {
   sourceOff: ['已关闭', 'Off'],
   executorWaitingSetup: ['执行器等待部署检查', 'Executor waiting for the deployment check'],
   // Header, search, and tabs
-  panel: ['Superagent', 'Superagent'],
+  panel: ['AIWS NEXT', 'AIWS NEXT'],
   openMaster: ['打开主 Session', 'Open main Session'],
   'manager.control': ['管理', 'Manager'],
   'manager.repositories': ['仓库', 'Repositories'],

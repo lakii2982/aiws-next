@@ -83,6 +83,7 @@ function hasCycle(nodes: Map<string, NodeRecord>): boolean {
  * facts with per-stream continuous watermarks, intent adjudication records, planning leases, grants, pools,
  * reservations, executor profiles, and revocation epochs. Every logical write is one envelope in one transaction.
  */
+/** SQLite-backed mission store: one envelope per logical write, graph CAS under lease epochs, idempotent facts and non-overselling reservations. */
 export class MissionStore implements MissionStoreApi {
   private readonly db: DatabaseSync
   private readonly leaseTtlMs: number

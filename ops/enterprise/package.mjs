@@ -66,7 +66,7 @@ try {
   mkdirSync(release)
   mkdirSync(npmStage)
   const { version } = readJson(join(source, 'package.json'))
-  const name = `dsh-superagent-${version}.tgz`
+  const name = `aiws-next-${version}.tgz`
   run('pnpm', ['pack', '--pack-destination', npmStage])
   run('tar', ['-xzf', join(npmStage, name), '-C', npmStage])
   const dependencies = vendorRuntime(join(npmStage, 'package'))

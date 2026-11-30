@@ -28,7 +28,7 @@ if(args[0]!=='plugin') fs.mkdirSync(path.join(process.env.DSH_HOME,'profiles',ar
 else {
   if(fs.existsSync(path.join(process.env.DSH_HOME,'fail-plugin-before'))) { console.error('fixture install failed'); process.exit(23); }
   const profile=args[args.indexOf('--profile')+1], target=args.find(arg=>arg.startsWith('link:')).slice(5);
-  const link=path.join(process.env.DSH_HOME,'profiles',profile,'node_modules','dsh-superagent');
+  const link=path.join(process.env.DSH_HOME,'profiles',profile,'node_modules','aiws-next');
   if(!fs.existsSync(path.join(process.env.DSH_HOME,'skip-plugin-link'))) {
     fs.mkdirSync(path.dirname(link),{recursive:true}); fs.rmSync(link,{recursive:true,force:true}); fs.symlinkSync(target,link,'dir');
   }
@@ -88,7 +88,7 @@ it('refreshes an owned profile to the new release without rewriting its patch, s
   await preparePilot()
   expect(calls()).toHaveLength(3)
   expect(calls()[2]!.args).toEqual(['plugin', '--profile', repository.profile, 'add', '--offline', `link:${realpathSync(bundle.root)}`])
-  expect(realpathSync(join(profile, 'node_modules', 'dsh-superagent'))).toBe(realpathSync(bundle.root))
+  expect(realpathSync(join(profile, 'node_modules', 'aiws-next'))).toBe(realpathSync(bundle.root))
   expect(JSON.parse(readFileSync(bundleMarker(), 'utf8'))).toEqual({ root: realpathSync(bundle.root), phase: 'ready' })
   expect(readFileSync(patch, 'utf8')).toBe(customPatch)
   expect(readFileSync(join(profile, '.superagent-ready'), 'utf8')).toBe(`${repository.id}:enterprise-pilot`)
@@ -112,7 +112,7 @@ it('verifies an older ready profile with no bundle record and treats aliases of 
   await prepare()
   expect(calls()).toHaveLength(3)
   expect(calls()[2]!.args).toContain('--offline')
-  expect(realpathSync(join(profileDirectory(), 'node_modules', 'dsh-superagent'))).toBe(realpathSync(bundle.root))
+  expect(realpathSync(join(profileDirectory(), 'node_modules', 'aiws-next'))).toBe(realpathSync(bundle.root))
 })
 it('retries an interrupted update even when the failed installer already changed the package link', async () => {
   await preparePilot()
@@ -121,7 +121,7 @@ it('retries an interrupted update even when the failed installer already changed
   nextRelease(); writeFileSync(fail, '')
   await expect(preparePilot()).rejects.toThrow('fixture install failed after linking')
   expect(JSON.parse(readFileSync(bundleMarker(), 'utf8'))).toEqual({ root: realpathSync(bundle.root), phase: 'updating' })
-  expect(realpathSync(join(profileDirectory(), 'node_modules', 'dsh-superagent'))).toBe(realpathSync(bundle.root))
+  expect(realpathSync(join(profileDirectory(), 'node_modules', 'aiws-next'))).toBe(realpathSync(bundle.root))
   expect(readFileSync(join(profileDirectory(), 'cordis.patch.yml'), 'utf8')).toBe(patch)
   rmSync(fail)
   await preparePilot()
@@ -139,7 +139,7 @@ it('requires the installed real path to match even if the installer reports succ
   rmSync(skip); await prepare()
   expect(calls()).toHaveLength(4)
   // The real symlink is authoritative; a ready record alone cannot mask a removed installation.
-  rmSync(join(profileDirectory(), 'node_modules', 'dsh-superagent'))
+  rmSync(join(profileDirectory(), 'node_modules', 'aiws-next'))
   await prepare()
   expect(calls()).toHaveLength(5)
   expect(JSON.parse(readFileSync(bundleMarker(), 'utf8')).phase).toBe('ready')
@@ -148,14 +148,14 @@ it('requires the installed real path to match even if the installer reports succ
 })
 it('checks rollout mode and isolated credentials before refreshing an existing profile', async () => {
   await preparePilot()
-  const original = realpathSync(join(profileDirectory(), 'node_modules', 'dsh-superagent'))
+  const original = realpathSync(join(profileDirectory(), 'node_modules', 'aiws-next'))
   nextRelease()
   await expect(prepare()).rejects.toThrow('rollout mode cannot change')
   const home = instanceHome(directory, repository.id)
   symlinkSync(join(directory, 'operator', '.credentials.yaml'), join(home, '.credentials.yaml'))
   await expect(preparePilot()).rejects.toThrow('dedicated file')
   expect(calls()).toHaveLength(2)
-  expect(realpathSync(join(profileDirectory(), 'node_modules', 'dsh-superagent'))).toBe(original)
+  expect(realpathSync(join(profileDirectory(), 'node_modules', 'aiws-next'))).toBe(original)
 })
 it('provisions an enterprise pilot in worktree mode without inheriting ambient credentials', async () => {
   vi.stubEnv('FIXTURE_AMBIENT_SECRET', 'fixture only')

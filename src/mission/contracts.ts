@@ -212,6 +212,7 @@ export type StoreErrorCode =
   | 'CONFLICT' | 'STALE' | 'INVALID' | 'NOT_FOUND' | 'LEASE_REQUIRED'
   | 'REVOKED' | 'OVERBOOKED' | 'CORRUPT'
 
+/** A typed mission-store failure; `code` is the contract's error code (CONFLICT, STALE, INVALID, …). */
 export class StoreError extends Error {
   constructor(public readonly code: StoreErrorCode, message: string) { super(message) }
 }

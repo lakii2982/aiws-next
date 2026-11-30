@@ -42,7 +42,7 @@ if (args[1] === '--from-default-profile') fs.mkdirSync(path.join(process.env.DSH
 `)
   const pkg = join(stage, 'package')
   await mkdir(join(pkg, 'lib'), { recursive: true })
-  await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: 'dsh-superagent', version: '0.1.1', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
+  await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: 'aiws-next', version: '0.1.1', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
   for (const filename of ['lib/index.js', 'lib/client.js', 'cordis.patch.yml']) await writeFile(join(pkg, filename), '')
   for (const dependency of ['zod', 'proper-lockfile']) {
     const location = join(pkg, 'node_modules', dependency)
@@ -50,10 +50,10 @@ if (args[1] === '--from-default-profile') fs.mkdirSync(path.join(process.env.DSH
     await writeFile(join(location, 'package.json'), JSON.stringify({ name: dependency, main: 'index.js' }))
     await writeFile(join(location, 'index.js'), 'module.exports = {}\n')
   }
-  const archive = join(release, 'dsh-superagent-0.1.1.tgz')
+  const archive = join(release, 'aiws-next-0.1.1.tgz')
   const packed = spawnSync('tar', ['-czf', archive, '-C', stage, 'package'], { encoding: 'utf8' })
   assert.equal(packed.status, 0, packed.stderr)
-  const metadata = { pluginVersion: '0.1.1', verifiedDshVersion: '0.2.2-rc.5', package: 'dsh-superagent-0.1.1.tgz',
+  const metadata = { pluginVersion: '0.1.1', verifiedDshVersion: '0.2.2-rc.5', package: 'aiws-next-0.1.1.tgz',
     packageSha256: createHash('sha256').update(await readFile(archive)).digest('hex') }
   const metadataFile = join(release, 'BUILD-INFO.json')
   const writeMetadata = value => writeFile(metadataFile, typeof value === 'string' ? value : JSON.stringify(value))
@@ -143,7 +143,7 @@ test('refuses a manifest for a different verified DSH version', async t => {
 
 test('checks the extracted plugin version against release metadata before touching DSH profiles', async t => {
   const f = await fixture(t)
-  await f.writeMetadata({ ...f.metadata, pluginVersion: '0.9.0', package: 'dsh-superagent-0.9.0.tgz' })
+  await f.writeMetadata({ ...f.metadata, pluginVersion: '0.9.0', package: 'aiws-next-0.9.0.tgz' })
   const result = f.run()
   assert.notEqual(result.status, 0)
   assert.match(await readFile(join(f.target, 'install.log'), 'utf8'), /package version does not match BUILD-INFO.json/)

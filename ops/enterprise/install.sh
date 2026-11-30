@@ -6,7 +6,7 @@ umask 077
 usage() {
   cat <<'EOF'
 Usage: ./install.sh --home /absolute/path [--port 3082] [--capacity 12]
-                    [--package /path/dsh-superagent-*.tgz] [--no-start]
+                    [--package /path/aiws-next-*.tgz] [--no-start]
 
 Run as the dedicated service account. The installation directory must be new.
 The installer uses only the packaged bundle and the existing DSH installation.
@@ -53,7 +53,7 @@ dsh_path=$(command -v dsh)
 
 if [[ -z "$archive" ]]; then
   shopt -s nullglob
-  archives=("$script_dir"/dsh-superagent-*.tgz)
+  archives=("$script_dir"/aiws-next-*.tgz)
   (( ${#archives[@]} == 1 )) || fail 'Place one release archive next to install.sh or specify --package'
   archive=${archives[0]}
 fi
@@ -73,7 +73,7 @@ try {
   try { info = JSON.parse(fs.readFileSync(metadata, 'utf8')); }
   catch (error) { throw new Error(error.code === 'ENOENT' ? 'Release verification failed: BUILD-INFO.json is missing next to install.sh' : 'Release verification failed: BUILD-INFO.json is unreadable or invalid JSON'); }
   if (!info || typeof info.pluginVersion !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(info.pluginVersion) ||
-      info.package !== `dsh-superagent-${info.pluginVersion}.tgz` || !/^[0-9a-f]{64}$/.test(info.packageSha256 ?? '')) {
+      info.package !== `aiws-next-${info.pluginVersion}.tgz` || !/^[0-9a-f]{64}$/.test(info.packageSha256 ?? '')) {
     throw new Error('Release verification failed: BUILD-INFO.json has invalid package metadata');
   }
   if (info.verifiedDshVersion !== '0.2.2-rc.5') throw new Error('Release verification failed: BUILD-INFO.json requires a different DSH version');
@@ -100,7 +100,7 @@ node - "$bundle" "$script_dir/BUILD-INFO.json" >> "$log" 2>&1 <<'NODE'
 const fs = require('node:fs'), path = require('node:path'), { createRequire } = require('node:module');
 const root = process.argv[2], manifest = path.join(root, 'package.json');
 const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-if (pkg.name !== 'dsh-superagent' || !pkg.dsh?.bundle?.patch) throw new Error('Unexpected release package');
+if (pkg.name !== 'aiws-next' || !pkg.dsh?.bundle?.patch) throw new Error('Unexpected release package');
 const info = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 if (pkg.version !== info.pluginVersion) throw new Error('Release package version does not match BUILD-INFO.json');
 for (const name of ['lib/index.js', 'lib/client.js', pkg.dsh.bundle.patch]) fs.accessSync(path.join(root, name));
@@ -123,10 +123,10 @@ const operatorTokenFile = path.join(home, 'operator.token');
 fs.writeFileSync(operatorTokenFile, crypto.randomBytes(32).toString('hex') + '\n', { flag: 'wx', mode: 0o600 });
 const patch = [
   { id: 'webserver', config: { host: '127.0.0.1', port: Number(port) } },
-  { id: 'dsh-superagent', config: { mode: 'manager', enterprisePilot: true, requireProtectedBranches: true,
+  { id: 'aiws-next', config: { mode: 'manager', enterprisePilot: true, requireProtectedBranches: true,
     maxRunningRepositories: Number(capacity), stateDir: path.join(home, 'manager'), operatorTokenFile } },
-  { id: 'dsh-superagent-github', disabled: true },
-  { id: 'dsh-superagent-feishu', disabled: true },
+  { id: 'aiws-next-github', disabled: true },
+  { id: 'aiws-next-feishu', disabled: true },
 ];
 fs.writeFileSync(path.join(home, 'dsh', 'profiles', profile, 'cordis.patch.yml'), JSON.stringify(patch, null, 2) + '\n', { mode: 0o600 });
 NODE

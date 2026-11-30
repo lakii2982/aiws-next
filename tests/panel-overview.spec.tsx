@@ -106,7 +106,7 @@ it('counts the messages not sent in the last day, linking to the Source status, 
   expect(activeRail()).toBe(zh['tab.source'])
 })
 
-it('names a failing part of dsh-superagent itself by its label', async () => {
+it('names a failing part of aiws-next itself by its label', async () => {
   server.health = { launch: { state: 'error', detail: 'spawn failed' }, relay: { state: 'ready', detail: 'Nothing waiting' } }
   await mount()
   expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toContain(zh.problemRuntime.replace('{name}', zh['health.launch']))
@@ -132,7 +132,7 @@ it('shows the overview in English', async () => {
     en.flowAcceptedLabel, en.executingLabel, en.queuedLabel, en.idleLabel])
 })
 
-it('lists the unavailable Evals one by one, without the health entry that counts them as a failure of dsh-superagent', async () => {
+it('lists the unavailable Evals one by one, without the health entry that counts them as a failure of aiws-next', async () => {
   server.health.evals = { state: 'error', detail: '1 Eval(s) unavailable in the last hour without a later judgement' }
   await mount()
   expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['飞书 来源异常', '评估未完成：这个文案好奇怪'])
@@ -196,7 +196,7 @@ it('keeps diagnostic paths and logs collapsed and labels each repository health 
   await mount()
   await click(rail(zh['nav.repository']))
   const hero = document.querySelector('.dt-repo-hero')!
-  expect(hero.textContent).not.toContain('/srv/dsh-superagent')
+  expect(hero.textContent).not.toContain('/srv/aiws-next')
   expect(hero.textContent).not.toContain('当前部署只有一个仓库')
   expect(hero.querySelector('.dt-tag')?.textContent).toBe('有服务异常')
   const health = all('.dt-health-item')
@@ -205,7 +205,7 @@ it('keeps diagnostic paths and logs collapsed and labels each repository health 
   expect(health.every(item => !(item as HTMLDetailsElement).open)).toBe(true)
   const advanced = document.querySelector<HTMLDetailsElement>('.dt-advanced')!
   expect(advanced.open).toBe(false)
-  expect(advanced.textContent).toContain('/srv/dsh-superagent')
+  expect(advanced.textContent).toContain('/srv/aiws-next')
 })
 
 it('offers retry instead of an endless repository loading label when state cannot be read', async () => {

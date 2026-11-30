@@ -111,7 +111,7 @@ it('refuses to change the workspace configuration while a worktree ticket is sti
     origin: { triggerId: 'trig-1' }, mandate: { strength: 'explicit', policyVersion: 'v1', basis: {},
       actor: { source: 'feishu', id: 'ou_alice' }, scope: 'small' },
     execution: { name: 'fix-abc123456789', directory: path, assignment: '', workspaceMode: 'worktree', repository: 'acme/widgets',
-      worktree: { path, branch: 'dsh-superagent/fix-abc123456789', baseRef: '', baseSha: '', repositoryId: 'acme--widgets' } } } as unknown as Ticket
+      worktree: { path, branch: 'aiws-next/fix-abc123456789', baseRef: '', baseSha: '', repositoryId: 'acme--widgets' } } } as unknown as Ticket
   store.tickets.save(ticket)
   const value = settings.block('executor').value as Record<string, unknown>
   const save = (mode: 'worktree' | 'isolated') =>

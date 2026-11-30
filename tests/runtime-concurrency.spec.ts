@@ -558,7 +558,7 @@ describe('a worker whose work runs in the background', () => {
     await h.runtime.idle()
     expect(reports()).toBe(reported)
   })
-  it('collects the end of a job left to a person until dsh-superagent stopped its workers', async () => {
+  it('collects the end of a job left to a person until aiws-next stopped its workers', async () => {
     const one = await handsOff({ state: 'blocked', summary: 'Which color?' })
     const agent = h.agents.get(one.sessionId)!
     const server = h.jobs.run(one.sessionId, 'pnpm dev')
@@ -573,7 +573,7 @@ describe('a worker whose work runs in the background', () => {
     expect(agent.followup.mock.calls.length).toBe(woken)
     expect(agent.status).toBe('idle')
   })
-  it('stops every worker\'s jobs and subagents when dsh-superagent stops, before it releases their tool limits', async () => {
+  it('stops every worker\'s jobs and subagents when aiws-next stops, before it releases their tool limits', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const job = h.jobs.run(one.sessionId), child = h.subagents.spawn(one.sessionId)
     await h.stop()
@@ -920,7 +920,7 @@ describe('the Executor\'s parts', () => {
       ? { name: 'fix-a', directory: '/w/checkout', assignment: '', workspaceMode: 'current', repository: 'acme/widgets' }
       : { name: 'fix-b', directory: '/state/work/worktrees/acme--widgets/fix-b', assignment: '', workspaceMode: 'worktree',
         repository: 'acme/widgets', worktree: { path: '/state/work/worktrees/acme--widgets/fix-b',
-          branch: 'dsh-superagent/fix-b', baseRef: '', baseSha: 'a'.repeat(40), repositoryId: 'acme--widgets' } }
+          branch: 'aiws-next/fix-b', baseRef: '', baseSha: 'a'.repeat(40), repositoryId: 'acme--widgets' } }
     const ticket = (id: string, title: string, mode: 'current' | 'worktree', report?: unknown) => ({ id, title, decisionId: 'd',
       channels: [], inputs: [], undelivered: [], createdAt: '1', updatedAt: '2', origin: { triggerId: `tr-${id}` },
       mandate: { strength: 'explicit', basis: {} }, execution: execution(mode),

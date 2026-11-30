@@ -71,7 +71,7 @@ it('maps worktree mode to a managed worktree per ticket and requires a repositor
   const path = join('/state/work/worktrees/acme--widgets', 'fix-abc123456789')
   expect(ticketExecution(ticket, accept, settings, '/state')).toEqual({ name: 'fix-abc123456789', directory: path,
     assignment: expect.any(String), workspaceMode: 'worktree', repository: 'acme/widgets',
-    worktree: { path, branch: 'dsh-superagent/fix-abc123456789', baseRef: '', baseSha: '', repositoryId: 'acme--widgets' } })
+    worktree: { path, branch: 'aiws-next/fix-abc123456789', baseRef: '', baseSha: '', repositoryId: 'acme--widgets' } })
   // Leaving the mode unset follows the repository, so a configured repository already lands here without any choice.
   expect(ticketExecution(ticket, accept, SettingsSchema.parse({ sources: { github: { config: { repository: 'acme/widgets' } } } }), '/state'))
     .toMatchObject({ directory: path, workspaceMode: 'worktree', repository: 'acme/widgets' })

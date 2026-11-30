@@ -25,6 +25,7 @@ function poolLevel(pool: PoolRecord): 'green' | 'yellow' | 'red' {
   return 'red'
 }
 
+/** Refreshes one live mission card after facts are written; 30 s between same-state patches, immediate on state changes. */
 export class CardService {
   private readonly lastAt = new Map<string, number>()
   private readonly lastState = new Map<string, string>()

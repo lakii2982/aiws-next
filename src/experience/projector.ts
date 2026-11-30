@@ -191,6 +191,7 @@ function buttonsFor(state: CardState, mission: MissionRecord): CardButton[] {
   }
 }
 
+/** Deterministic projection of mission events into the eight-state card and its Feishu card JSON. */
 export class CardProjector implements Projector {
   project(input: ProjectorInput): CardModel {
     const events = orderedEvents(input.recentEvents)
