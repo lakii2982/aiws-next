@@ -137,7 +137,13 @@ export class MissionStore implements MissionStoreApi {
   }
 
   close(): void { this.db.close() }
-  private ts(): string { return new Date(this.clock()).toISOString() }
+  private lastTsMs = 0
+  /** Monotonic timestamps: two logical writes never share a millisecond, so time-ordered folds stay deterministic. */
+  private ts(): string {
+    const nowMs = Math.max(this.clock(), this.lastTsMs + 1)
+    this.lastTsMs = nowMs
+    return new Date(nowMs).toISOString()
+  }
 
   /** Runs `operation` in a transaction: `BEGIN IMMEDIATE` at the outer level, savepoints when nested; rolls back on error. */
   private tx<T>(operation: () => T): T {
@@ -334,7 +340,25 @@ export class MissionStore implements MissionStoreApi {
   readEvents(missionId: string, sinceTxn: number, limit = 50): EventPage {
     const rows = this.db.prepare('SELECT value FROM events WHERE mission_id=? AND txn>? ORDER BY txn LIMIT ?').all(missionId, sinceTxn, limit + 1) as { value: string }[]
     const items = rows.slice(0, limit).map(row => JSON.parse(row.value) as EventEnvelope)
-    return { items, ...(rows.length > limit && items.length > 0 ? { nextCursor: items[items.length - 1]!.txn } : {}) }
+    const nextCursor = rows.length > limit && items.length > 0 ? { nextCursor: items[items.length - 1]!.txn } : {}
+    // Full reads (cursor 0) also surface mission facts as synthetic envelopes so cards, status and
+    // projections can see worker reports. Facts carry their own stream sequence; offset their txn to
+    // keep ordering stable against event envelopes.
+    if (sinceTxn !== 0) return { items, ...nextCursor }
+    const factRows = this.db.prepare(
+      `SELECT f.value AS value, f.ts AS ts, f.txn AS txn FROM facts f
+       LEFT JOIN nodes n ON n.node_id = json_extract(f.value, '$.nodeId')
+       WHERE n.mission_id = ? OR json_extract(f.value, '$.payload.missionId') = ?
+       ORDER BY f.ts, f.txn`).all(missionId, missionId) as { value: string; ts: string; txn: number }[]
+    const synthetic: EventEnvelope[] = factRows.map(row => {
+      const fact = JSON.parse(row.value) as { actorName?: string; actor?: string; type: string; nodeId?: string; humanSummary?: string; payload?: Record<string, unknown> }
+      return { txn: 1000000 + row.txn, ts: row.ts, actor: fact.actorName ?? fact.actor ?? 'worker',
+        actorKind: (fact.actor as EventEnvelope['actorKind']) ?? 'worker',
+        events: [{ type: fact.type as EventEnvelope['events'][number]['type'], ...(fact.nodeId ? { nodeId: fact.nodeId } : {}), ...(fact.humanSummary ? { humanSummary: fact.humanSummary } : {}), ...(fact.payload ? { payload: fact.payload } : {}) }],
+        revisionAfter: 0 }
+    })
+    const merged = [...items, ...synthetic].sort((a, b) => a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : a.txn - b.txn)
+    return { items: merged.slice(0, Math.max(limit, merged.length)), ...nextCursor }
   }
 
   /** Appends a fact; idempotent on factId. `receivedSeq` is the DSH-assigned per-stream sequence (numeric factId suffix). */

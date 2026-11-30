@@ -419,6 +419,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/manager/instances.ts` | Multi-repository management, deterministic Feishu routing and isolated execution |
 | `src/manager/readiness.ts` | `readiness`: the five readiness dimensions of one Repository, instance, checkout, agent, Feishu and queued deliveries, each with its state, its detail and where an operator repairs it |
 | `src/manager/runtime.ts` | Multi-repository management, deterministic Feishu routing and isolated execution; forwards a registered repository's panel API with its credential |
+| `src/mission/contracts.ts` | The frozen mission-store contracts: mission and node records, event envelopes, intents, planning leases, pools and reservations |
+| `src/mission/store.ts` | `MissionStore`: the SQLite mission store behind those contracts — one envelope per logical write, monotonic timestamps, graph CAS with lease epochs, idempotent facts with per-stream watermarks, reservations that cannot oversell |
+| `src/experience/contracts.ts` | The card contracts: the eight card states, `CardModel`, `Projector` and `CardChannel` |
+| `src/experience/projector.ts` | `CardProjector`: deterministic projection from mission events into a card and its Feishu interactive-card JSON, with the 30 KB truncation order |
+| `src/experience/feishu-cards.ts` | `FeishuCardChannel`: sends interactive cards and patches them in place through the bot's lark CLI, classifying transient and permanent failures |
+| `src/orchestrator/card-service.ts` | `CardService` and `MissionTargets`: one live card per mission, refreshed after facts are written and throttled to 30 s between same-state patches |
+| `src/orchestrator/mission-tools.ts` | The mission tools of Executor Sessions (`mission_start`, `mission_step`, `mission_delegate`, `mission_finish`, `mission_status`) and the main Session's read-only status tool |
 
 ## Tests
 
@@ -484,6 +491,18 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/manager-runtime.spec.ts` | Real loopback bridge authentication, delivery recovery and reply scope using a fake bot; concurrent routing of 120 synthetic identities across 5 teams and 12 fake repository executors, cross-repository authorization rejection, duplicate ingress and drained queues (control-plane regression, not model throughput or production load) |
 
 | `tests/bot-facade.spec.ts` | Bot-only command forwarding without modifying personal authentication |
+
+| `tests/mission/events.spec.ts` | Mission envelopes: monotonic transactions, revisions and paged reads |
+| `tests/mission/graph.spec.ts` | Graph CAS against two connections, cycles, dangling edges, node versions, request replay and lease epochs |
+| `tests/mission/lease.spec.ts` | Planning leases: one-way epochs, takeover after expiry, old sessions refused, renewal not touching the graph revision |
+| `tests/mission/intents.spec.ts` | Intent idempotency, digest conflicts and state history |
+| `tests/mission/facts.spec.ts` | Facts: per-stream watermarks (7, 9 → 7; then 8 → 9), idempotent replay and stream overrides |
+| `tests/mission/reservations.spec.ts` | Reservations that cannot oversell, mission-level spending, TTL only for unbound runs and illegal transitions |
+| `tests/mission/revocation.spec.ts` | Revocation epochs and the five checkpoints' assertion helper |
+| `tests/mission/fold-at.spec.ts` | Time-ordered folds of mission snapshots, plus executor profiles and bindings |
+| `tests/experience/projector.spec.ts` | Eight card states and their priority matrix, micro-report truncation, buttons and the 30 KB card JSON trims |
+| `tests/experience/feishu-cards.spec.ts` | The Feishu card channel: send and patch commands, message id parsing and failure classification |
+| `tests/orchestrator/mission-tools.spec.ts` | Mission tools end to end on a fake store: registration, unlock, both fuses, delegation, finish and status |
 
 ## Persistence
 

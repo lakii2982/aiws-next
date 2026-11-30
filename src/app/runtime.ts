@@ -52,7 +52,7 @@ import { MissionStore } from '../mission/store.ts'
 import type { MissionStoreApi } from '../mission/contracts.ts'
 import { CardProjector } from '../experience/projector.ts'
 import { CardService, MissionTargets } from '../orchestrator/card-service.ts'
-import { LarkCardChannel } from '../orchestrator/lark-card.ts'
+import { FeishuCardChannel } from '../experience/feishu-cards.ts'
 import { missionStatusTool, missionTools, type MissionToolsHost } from '../orchestrator/mission-tools.ts'
 
 // Source plugins interact with aiws-next exclusively through the `SourceHost` service interface.
@@ -120,7 +120,7 @@ export class Runtime extends Service implements SourceHost {
       try {
         openedMission = new MissionStore(join(machine.stateDir, 'mission.db'))
         const targets = new MissionTargets()
-        const cards = new CardService(openedMission, new CardProjector(), target => new LarkCardChannel(commands, target.botId), targets)
+        const cards = new CardService(openedMission, new CardProjector(), target => new FeishuCardChannel(commands, target.botId), targets)
         this.missionHost = { store: openedMission, targets, cards }
       } catch (error) {
         try { openedMission?.close() } catch { /* Preserve the initialization error. */ }

@@ -46,6 +46,7 @@ export function currentManagerOrigin(stateDir: string, repositoryId: string, fal
 export function bridgeOptions(args: string[]): Map<string, string | true> {
   const options: Record<string, readonly string[]> = {
     '+messages-reply': ['--message-id', '--markdown', '--reply-in-thread', '--idempotency-key'],
+    '+messages-send': ['--chat-id', '--msg-type', '--content'],
     '+chat-members-list': ['--chat-id', '--member-types', '--page-all', '--page-limit'],
     '+chat-list': ['--page-all', '--page-size'],
     '+messages-mget': ['--message-ids', '--no-reactions'],
@@ -53,10 +54,11 @@ export function bridgeOptions(args: string[]): Map<string, string | true> {
     '+messages-resources-download': ['--message-id', '--file-key', '--type', '--output'],
   }
   const api = args[0] === 'api' && args[1] === 'GET'
-  const allowed = api ? ['--params'] : args[0] === 'im' ? options[args[1] ?? ''] : undefined
+  const patching = args[0] === 'im' && args[1] === 'messages' && args[2] === 'patch'
+  const allowed = api ? ['--params'] : patching ? ['--message-id', '--data'] : args[0] === 'im' ? options[args[1] ?? ''] : undefined
   if (!allowed || (api && !['/open-apis/im/v1/messages', '/open-apis/im/v1/messages/mget'].includes(args[2] ?? ''))) throw new Error('Unsupported Feishu bridge command')
   const flags = new Set(['--page-all', '--no-reactions', '--reply-in-thread']), found = new Map<string, string | true>()
-  for (let index = api ? 3 : 2; index < args.length; index++) {
+  for (let index = api ? 3 : patching ? 3 : 2; index < args.length; index++) {
     const name = args[index]!
     if (!allowed.includes(name) || found.has(name)) throw new Error('Unsupported or duplicate Feishu bridge option')
     if (flags.has(name)) found.set(name, true)
