@@ -8,7 +8,7 @@
 
 ## 打开本地工作主控
 
-1. 准备已初始化的标准 AI Workspace、可用的 DSH 模型，以及本机 Agent Bridge。在已安装这份插件包的 DSH Web 配置中，为宿主进程设置 `AIWS_WORKSPACE`（工作区绝对路径）。若标准版启动器不在工作区同级的 `aiws_core/aiws`，另设 `AIWS_MCP_LAUNCHER` 指向实际的 `aiws`。Bridge 默认从已安装的本地插件中发现，也可用 `AIWS_AGENT_BRIDGE_SERVER` 指向其 `server/bridge.mjs`。
+1. 准备已初始化的标准 AI Workspace、可用的 DSH 模型，以及本机 Agent Bridge。在 DSH profile 的 `aiws-next-local-work` 条目中设置 `workspaceRoot` 为工作区绝对路径，设置 `launcher` 为标准 AI Workspace 的 `aiws` 启动器绝对路径。未设置时，插件继续读取 `AIWS_WORKSPACE` 与 `AIWS_MCP_LAUNCHER` 环境变量，并会在工作区同级寻找 `aiws_core/aiws`。Bridge 默认从已安装的本地插件中发现，也可用 `AIWS_AGENT_BRIDGE_SERVER` 指向其 `server/bridge.mjs`。
 2. 在 DSH Web 新建会话，第一条消息前选 **AI Workspace 工作主控**。说明项目、可用材料和要交付的文件，已有任务可以直接报任务号。
 3. 从主会话打开这项任务的实时流程图。在图上的「本地代理设置」添加本机已经发现的执行者，回到任务可查看每步由谁负责、运行是否结束、退回原因和文件版本。
 4. 收到文件后可在本机查看。工作主控把所交付文件的路径和 SHA-256 写回同一 AI Workspace 任务；正式发布和对外发送另按用户授权办理。
@@ -25,7 +25,7 @@
 
 ## 本地试装包
 
-仓库根目录运行 `pnpm build` 和 `pnpm pack`，会得到 `aiws-next-0.2.0-local.2.tgz`。安装到用于试用的 DSH Web 配置时，用 `dsh plugin --profile <配置名> add <包的绝对路径>`。该配置的 `dsh.profile.bundles` 需包含 `aiws-next`。重新启动该配置后即可在新会话中选择工作主控。
+仓库根目录运行 `pnpm build` 和 `pnpm pack`，会得到 `aiws-next-0.2.0-local.3.tgz`。安装到用于试用的 DSH Web 配置时，用 `dsh plugin --profile <配置名> add <包的绝对路径>`。该配置的 `dsh.profile.bundles` 需包含 `aiws-next`。重新启动该配置后即可在新会话中选择工作主控。
 
 ## 给维护者
 

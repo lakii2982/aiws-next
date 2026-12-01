@@ -18,10 +18,12 @@ it('limits the chosen session and returns a lossless JSON plan on the older DSH 
   }}
   const ordinary = {id: 'ordinary', session: {header:{agentPreset:'standard'}}}
   const ctx = {get: () => undefined, effect: () => {}, on: () => {}, agents: {list: () => [ordinary,controller]}}
-  vi.stubEnv('AIWS_WORKSPACE',root)
-  vi.spyOn(StandardWorkspace.prototype,'open').mockResolvedValue({jid:'JOB-1',title:'核对会议结论',jobDir:root,projectId:'PRJ-1'})
+  vi.stubEnv('AIWS_WORKSPACE',join(root,'shell-workspace'))
+  vi.stubEnv('AIWS_MCP_LAUNCHER',join(root,'shell-launcher'))
+  const launcher=join(root,'aiws-from-profile')
+  const opened=vi.spyOn(StandardWorkspace.prototype,'open').mockResolvedValue({jid:'JOB-1',title:'核对会议结论',jobDir:root,projectId:'PRJ-1'})
   try {
-    apply(ctx as unknown as Context)
+    apply(ctx as unknown as Context,{workspaceRoot:root,launcher})
     expect(limit.mock.calls).toEqual([[{allow:[]}]])
     for (const entry of tools.values()) {
       expect(Object.getOwnPropertySymbols(entry.parameters)).toEqual([])
@@ -31,6 +33,7 @@ it('limits the chosen session and returns a lossless JSON plan on the older DSH 
     expect([...tools.keys()].every(name=>name.startsWith('work_'))).toBe(true)
     const execution={signal: new AbortController().signal}
     await tools.get('work_open')!.execute({jid:'JOB-1',intent:'核对'},execution)
+    expect(opened.mock.instances[0]).toMatchObject({root,launcher})
     const view=await tools.get('work_plan')!.execute({jid:'JOB-1',nodes:[{id:'source',title:'核对来源',source:'dsh',agent:'DSH'}]},execution)
     expect(view).toStrictEqual(JSON.parse(JSON.stringify(view)))
     expect(view).toMatchObject({version:1,nodes:[{id:'source',label:'待开始'}]})

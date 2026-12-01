@@ -12,16 +12,22 @@ import { boundedWorkerTools } from './worker-tools.ts'
 export const name = 'aiws-next-local-work'
 export const inject = ['agents', 'tools', 'systemPrompt']
 export { WORK_CONTROLLER_PRESET }
+export interface LocalWorkConfig {
+  /** Persisted in the DSH profile so the desktop host need not inherit shell environment variables. */
+  workspaceRoot?: string
+  launcher?: string
+}
 const controllerPrompt = '你是日常工作的工作主控。与发起人明确项目、资料、交付物和验收条件。用 work_open 打开任务，work_plan 登记步骤；整理、起草、修订和复核必须派给执行者。原生子代理可读取授权文件、提交文本；需要制作 Office 文件时选已启用的本地代理。安排显式的工作主控检查节点，并让最终验收直接依赖要交付的文件和独立复核。主动告诉用户 work_panel 返回的本地任务图链接。收到运行回报后用 work_inspect 阅读文件，再用 work_accept 或 work_return 记录决定。最终通过后用 work_deliver 把已核对的文件交给用户。资料不齐、执行者不可用或用户喊停时说明当前状态。'
 const workerPrompt = '你负责 AI Workspace 的单个工作步骤。先列出收到的文件，只读取本步骤的输入，按指派核对内容，引用原文位置，将结果提交到本步骤的输出目录。完成后报告文件名和待确认项。'
 
 /** Mount independent task tools into the selected main chat and its owned worker scopes. */
-export function apply(ctx: Context) {
+export function apply(ctx: Context, config: LocalWorkConfig = {}) {
   let mode: LocalWorkMode | undefined
   const bindings = new Map<Agent, { role: string; release: () => void }>()
   function getMode() {
     if (!mode) {
-      const workspace = new StandardWorkspace()
+      const workspace = new StandardWorkspace(config.workspaceRoot || process.env.AIWS_WORKSPACE,
+        config.launcher || process.env.AIWS_MCP_LAUNCHER)
       mode = new LocalWorkMode(ctx, workspace, new WorkGraphService({stateFile: join(workspace.root, '.workspace', 'local-work', 'graphs.json')}))
     }
     return mode
