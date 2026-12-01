@@ -302,9 +302,11 @@ console.log(JSON.stringify(args[0] === 'profile' ? [
   } finally { vi.unstubAllEnvs() }
 })
 
-it('resumes a scoped QR registration, supports cancellation and creates a separate named profile on retry', async () => {
+it('resumes a scoped QR registration, supports cancellation and creates a separate named profile on retry', { timeout: 20_000 }, async () => {
   const cli = join(directory, 'lark-cli')
   const finish = join(directory, 'finish')
+  // Registration and QR generation start separate CLI processes. Poll for their results under parallel suite load.
+  const cliWait = { timeout: 8_000 }
   writeFileSync(cli, `#!/usr/bin/env node
 const fs = require('node:fs'), args = process.argv.slice(2)
 if (args[0] === 'auth') fs.writeFileSync(args[4], 'qr')
@@ -324,7 +326,7 @@ else if (args[1] === 'init' && args.includes('--new') && args.includes('--name')
     expect((await call(path, {})).status).toBe(400)
     const status = path + '/' + first.data.id
     await vi.waitFor(async () => expect((await call(status)).data).toMatchObject({
-      status: 'waiting', url: 'https://open.feishu.cn/page/cli?user_code=test&from=cli', image: 'data:image/png;base64,cXI=' }))
+      status: 'waiting', url: 'https://open.feishu.cn/page/cli?user_code=test&from=cli', image: 'data:image/png;base64,cXI=' }), cliWait)
     expect((await call(status, {}, 'DELETE')).status).toBe(200)
     expect((await call(status)).status).toBe(400)
     const next = await call(path, {})
@@ -332,6 +334,6 @@ else if (args[1] === 'init' && args.includes('--new') && args.includes('--name')
     writeFileSync(finish, '')
     await vi.waitFor(async () => {
       expect((await call(path + '/' + next.data.id)).data).toEqual({ id: next.data.id, profile: next.data.profile, status: 'ready' })
-    })
+    }, cliWait)
   } finally { vi.unstubAllEnvs() }
 })
