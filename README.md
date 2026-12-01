@@ -8,6 +8,8 @@
 
 ## 打开本地工作主控
 
+第一次试用可以照着[周会行动清单桌面使用说明](examples/daily-work/桌面试用指南.zh-CN.md)进行。里面有三条可直接发送的消息，以及最终文件的核对表。
+
 1. 准备已初始化的标准 AI Workspace、可用的 DSH 模型，以及本机 Agent Bridge。在 DSH profile 的 `aiws-next-local-work` 条目中设置 `workspaceRoot` 为工作区绝对路径，设置 `launcher` 为标准 AI Workspace 的 `aiws` 启动器绝对路径。未设置时，插件继续读取 `AIWS_WORKSPACE` 与 `AIWS_MCP_LAUNCHER` 环境变量，并会在工作区同级寻找 `aiws_core/aiws`。Bridge 默认从已安装的本地插件中发现，也可用 `AIWS_AGENT_BRIDGE_SERVER` 指向其 `server/bridge.mjs`。
 2. 在 DSH Desktop 或 DSH Web 新建会话，第一条消息前选 **AI Workspace 工作主控**。说明项目、可用材料和要交付的文件，已有任务可以直接报任务号。
 3. 在工作主控会话顶部点「任务流程图」。选定任务后可查看步骤、依赖、实际代理、退回原因和文件版本。在「设置 → 本地代理」检查连接、添加或移除可派工的执行者。
