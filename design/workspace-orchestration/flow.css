@@ -1,0 +1,36 @@
+.task-flow {
+  position:relative; overflow:auto; border:1px solid #dce0db; border-radius:12px; background-color:#f8faf8;
+  background-image:radial-gradient(#d6dcd6 .75px, transparent .85px); background-size:16px 16px;
+}
+.task-flow__canvas { position:relative; margin:auto }
+.task-flow__wires { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+.task-flow__wire { fill:none; stroke-width:1.7 }
+.task-flow__wire--superseded { stroke-dasharray:4 4; stroke-width:1.4 }
+.task-flow__wire-label { font:11px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; fill:#526158; paint-order:stroke; stroke:#f8faf8; stroke-width:4px; stroke-linejoin:round }
+.task-flow__node {
+  position:absolute; display:flex; flex-direction:column; align-items:stretch; width:var(--node-width); height:var(--node-height);
+  padding:10px 12px; border:1px solid #ccd4cd; border-radius:9px; background:#fff; text-align:left;
+  box-shadow:0 1px 3px rgb(27 42 29 / 6%); color:#202722;
+}
+.task-flow__node:hover { border-color:#80988a }
+.task-flow__node[aria-pressed="true"] { border-color:#67889a; box-shadow:0 0 0 2px rgb(67 111 132 / 14%); z-index:1 }
+.task-flow__node:focus-visible { outline:2px solid #3d718f; outline-offset:3px }
+.task-flow__node--queued { background:#fafbf9; border-color:#d7ddd6 }
+.task-flow__node--returned,.task-flow__node--blocked { border-color:#cfad94 }
+.flowNodeCap { display:flex; justify-content:space-between; align-items:center; gap:3px; font-size:10px; line-height:15px; white-space:nowrap }
+.flowSource { color:#626b63; overflow:hidden; text-overflow:ellipsis }
+.flowState { display:inline-flex; align-items:center; gap:3px; font-weight:550; color:#656c64 }
+.flowState i { font-style:normal; font-family:system-ui }
+.task-flow__node--running .flowState { color:#30648a }
+.task-flow__node--done .flowState { color:#427048 }
+.task-flow__node--returned .flowState,.task-flow__node--blocked .flowState { color:#91583d }
+.flowTitle { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; margin-block:7px 3px; font-size:14px; font-weight:640; line-height:1.3; overflow-wrap:anywhere }
+.flowAgent { display:block; flex:none; margin-top:auto; font-size:12px; font-weight:500; line-height:16px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#454e47 }
+.task-flow__legend { display:flex; align-items:center; flex-wrap:wrap; gap:14px; margin:0 16px 10px; width:max-content; max-width:calc(100% - 32px); font-size:11px; line-height:16px; color:#646e65 }
+.task-flow__legend span { display:inline-flex; align-items:center; gap:5px }
+.flowLine { width:15px; height:0; border-top:1.5px solid #84928b }
+.flowLine.revision { border-color:#b26748 }.flowLine.superseded { border-color:#a9ada7; border-top-style:dashed }
+@media(max-width:650px){.task-flow__node{padding:9px}.flowTitle{font-size:13px}.task-flow__legend{gap:9px}}
+
+.task-flow__node--returned.is-resolved {border-color:#d7ddd6}
+.task-flow__node--returned.is-resolved .flowState {color:#646c62}
