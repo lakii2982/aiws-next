@@ -1,11 +1,13 @@
-# aiws-next bundle layer: inserts the plugins without configuration, and the agent presets its Sessions run under. The
-# profile supplies the `aiws-next` entry's stateDir (see docs/006-deployment.md and examples/profile.cordis.patch.yml); the plugin
-# refuses to start without stateDir.
+# Daily work runs independently of the opt-in legacy repository services.
 - insert:
+    - id: aiws-next-local-work
+      name: aiws-next/local-work
     - id: aiws-next
       name: aiws-next
+      disabled: true
     - id: aiws-next-github
       name: aiws-next/github-watch
+      disabled: true
     # Optional Feishu Source; requires configuring a bot CLI after enabling.
     - id: aiws-next-feishu
       name: aiws-next/feishu-watch
@@ -174,6 +176,40 @@
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+    # A person can opt into this Session when a complex non-development task needs an AI Workspace supervisor. The
+    # controller deliberately has no shell, filesystem, web, delegation or skill tools; aiws-next registers its narrow
+    # `work_*` control-plane tools and creates bounded workers for the actual work.
+    - id: aiws-next-work-controller-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: aiws-next-work-controller
+        name: AI Workspace 工作主控
+        description: 手动选择，用于拆分、派发、跟踪和验收 AI Workspace 任务；不直接操作本机文件或命令。
+        order: 92
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
           - id: compaction
             name: cordis:group
             group: true

@@ -1,6 +1,6 @@
 // The prototype runs only in the browser. Each action represents one reported event.
 window.briefTask = (() => {
-  const lead = 'Super-Agent';
+  const lead = '工作主控';
   const statuses = {done:'已完成', running:'执行中', queued:'待执行', blocked:'待改派', returned:'已退回'};
   const plannedEditor = {id:'antigravity', name:'Antigravity', protocol:'ACP'};
   const timestamp = () => new Date().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'});
@@ -71,11 +71,11 @@ window.briefTask = (() => {
       for (const agent of agents) action('assign:'+agent.id,agent.id === 'antigravity' ? '启动 Antigravity 修订' : '改派给 '+agent.name);
     } else if (stage === 2) action('revise','提交 '+editor.name+' 修订稿');
     else if (stage === 3) action('review','完成 DSH 事实复核');
-    else if (stage === 4) action('accept','Super-Agent 验收通过');
+    else if (stage === 4) action('accept','工作主控 验收通过');
 
     if (stage > 0) files.push({title:'v1 · Codex 初稿',detail:revision ? '已退回。纪要 A 第 3 段的设备清册漏录。' :
-      stage === 5 ? 'Super-Agent 已验收。' : '含行动清单.xlsx 和事项简报.docx。'});
-    if (revision && stage >= 3) files.push({title:'v2 · '+editor.name+' 修订稿',detail:stage === 5 ? 'Super-Agent 已验收修订稿。' : '已补录设备清册，保留原稿和对应出处。'});
+      stage === 5 ? '工作主控 已验收。' : '含行动清单.xlsx 和事项简报.docx。'});
+    if (revision && stage >= 3) files.push({title:'v2 · '+editor.name+' 修订稿',detail:stage === 5 ? '工作主控 已验收修订稿。' : '已补录设备清册，保留原稿和对应出处。'});
     const status = [waiting ? '等待执行者' : '正在起草','检查初稿',waiting ? '等待改派' : '正在修订','事实复核中','等待最终验收','已验收'][stage];
     const localNode = nodes.find(item=>item.source==='本地代理' && item.status==='running');
     return {nodes,edges,actions,files,status,version:revision ? (editor.id===plannedEditor.id ? 2 : 3) : 1,
@@ -86,11 +86,11 @@ window.briefTask = (() => {
     if (!project(task,agents).actions.some(action=>action.id===id) || id==='settings') return;
     let text;
     if (id==='start-draft') {task.waiting=false; text='Codex 开始起草。';}
-    if (id==='submit') {task.stage=1; text='Codex 提交初稿 v1，Super-Agent 开始检查。';}
+    if (id==='submit') {task.stage=1; text='Codex 提交初稿 v1，工作主控 开始检查。';}
     if (id==='pass') {task.stage=3; task.outcome='direct'; text='初稿通过检查，DSH 复核助手开始核对 v1。';}
     if (id==='return') {
       task.stage=2; task.outcome='revision'; task.waiting=!enabled(agents,'antigravity');
-      text='Super-Agent 退回 v1：漏录设备清册。AI Workspace 追加 Antigravity 修订，后续复核改为等待 v2。';
+      text='工作主控 退回 v1：漏录设备清册。AI Workspace 追加 Antigravity 修订，后续复核改为等待 v2。';
       if (task.waiting) text+=' Antigravity 当前不可用，等待改派。';
     }
     if (id.startsWith('assign:')) {
@@ -99,8 +99,8 @@ window.briefTask = (() => {
       text=agentId===plannedEditor.id ? name+' 开始修订。' : '原定 Antigravity 不可用，修订步骤改派给 '+name+'，其他依赖照旧。';
     }
     if (id==='revise') {task.stage=3; text=(task.revisionAgent || plannedEditor).name+' 提交修订稿 v2，DSH 开始复核新版。';}
-    if (id==='review') {task.stage=4; text='DSH 完成事实核对，材料转交 Super-Agent 验收。';}
-    if (id==='accept') {task.stage=5; text='Super-Agent 验收通过 '+(task.outcome==='revision'?'v2':'v1')+'，文件已准备交付。';}
+    if (id==='review') {task.stage=4; text='DSH 完成事实核对，材料转交 工作主控 验收。';}
+    if (id==='accept') {task.stage=5; text='工作主控 验收通过 '+(task.outcome==='revision'?'v2':'v1')+'，文件已准备交付。';}
     if (text) task.history.push(event(text));
   }
   return {title:'项目周会简报',description:'对照两份会议纪要和上周事项表，制作行动清单与一页简报。',initial,project,apply};

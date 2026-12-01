@@ -99,6 +99,7 @@
   }
   const symbols={done:'✓',running:'●',queued:'○',returned:'↩',blocked:'!'};
   function shortStatus(node) {
+    if (node.liveState) return node.liveState;
     if (node.label?.includes('修订已提交')) return '已处理';
     if (node.status==='done' && node.label?.includes('退回')) return '原稿退回';
     return {done:'完成',running:'进行中',queued:'等待',returned:'退回',blocked:'待派'}[node.status]||node.status;

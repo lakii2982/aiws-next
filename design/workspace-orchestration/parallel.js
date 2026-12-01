@@ -76,7 +76,7 @@
     if (kimiRunning) actions.push({ id: 'finish-kimi', label: '完成 Kimi 费用核对' });
     if (!task.dshDone) actions.push({ id: 'finish-dsh', label: '完成 DSH 条件核对' });
     if (bothDone && !task.summaryDone) actions.push({ id: 'finish-summary', label: '完成比选摘要' });
-    if (task.summaryDone && !task.accepted) actions.push({ id: 'accept', label: 'Super-Agent 验收通过' });
+    if (task.summaryDone && !task.accepted) actions.push({ id: 'accept', label: '工作主控 验收通过' });
 
     const progress = bothDone ? '正在汇总' : !task.kimiStarted ? (kimiAvailable ? '等待启动费用核对' : '等待费用核对代理') : task.dshDone ? '费用核对中' : task.kimiDone ? '条件核对中' : '并行核对中';
     return {
@@ -106,7 +106,7 @@
           task.summaryDone ? '场地比选摘要 · v1' : '等待汇总', 'join'
         ),
         node(
-          'accept', '核对交付版本并验收', 'Super-Agent', '验收流程', acceptanceStatus === 'queued' ? '尚无实际连接' : '工作区记录', acceptanceStatus,
+          'accept', '核对交付版本并验收', '工作主控', '验收流程', acceptanceStatus === 'queued' ? '尚无实际连接' : '工作区记录', acceptanceStatus,
           task.accepted ? '已验收' : (task.summaryDone ? '待验收' : '等待摘要'),
           task.summaryDone ? '核对摘要是否同时覆盖预算与场地条件。' : '等待可验收的摘要版本。',
           task.accepted ? '验收记录 · v1' : '等待验收', 'accept'
@@ -125,7 +125,7 @@
         if (task.dshDone) files.push({ title: '条件核对表 · v1', detail: 'DSH 已标明容量、交通和档期。' });
         if (task.summaryDone) files.push({
           title: '场地比选摘要 · v1',
-          detail: task.accepted ? '已验收。预算、容量、交通与档期都有来源。' : '等待 Super-Agent 验收。'
+          detail: task.accepted ? '已验收。预算、容量、交通与档期都有来源。' : '等待 工作主控 验收。'
         });
         return files;
       }()),
@@ -158,7 +158,7 @@
       addHistory(task, 'DSH 汇总助手已将两条核对结果汇合为场地比选摘要 v1。');
     } else if (action === 'accept') {
       task.accepted = true;
-      addHistory(task, 'Super-Agent 已验收场地比选摘要 v1。');
+      addHistory(task, '工作主控 已验收场地比选摘要 v1。');
     }
     return task;
   }

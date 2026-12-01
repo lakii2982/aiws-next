@@ -1,0 +1,8 @@
+:root {font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#262b27;background:#fbfcfa}
+*{box-sizing:border-box}body{margin:0}header{height:56px;display:flex;gap:15px;align-items:center;padding:0 4vw;background:white;border-bottom:1px solid #e1e5e0}
+header strong{font-size:17px}header span,p{color:#5b655e}header button{margin-left:auto}
+button{font:inherit;cursor:pointer;background:white;border:1px solid #cfd5ce;border-radius:7px;padding:5px 11px}
+main{width:min(1240px,94vw);margin:32px auto}h1{font-size:clamp(23px,3vw,34px);margin:0}h2{font-size:17px}#identity{font-size:12px;margin-bottom:3px}
+#detail,#files:not(:empty),details,#agents>div{padding:12px 0;border-bottom:1px solid #e1e5df}
+#detail dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 20px;margin:0}dt{color:#687368}dd{margin:0;overflow-wrap:anywhere}
+#agents>div{display:flex;align-items:center;gap:14px}#agents button{margin-left:auto}li{padding:3px 0}button:focus-visible{outline:2px solid #446f88}

@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>任务流程 · AI Workspace</title><link rel="stylesheet" href="/live.css"><link rel="stylesheet" href="/flow.css">
+<script defer src="/flow.js"></script><script defer src="/live.js"></script></head><body>
+<header><strong>AI Workspace</strong><span>本地工作主控</span><button id="settings" hidden>本地代理设置</button></header>
+<main><p id="identity"></p><h1 id="title">正在读取任务</h1><p id="status" role="status"></p>
+<section id="task"><div id="flowViewport"></div><section id="detail"></section><section id="files"></section><details><summary>执行记录</summary><ol id="history"></ol></details></section>
+<section id="pool" hidden><h2>本地代理设置</h2><p>添加后可接收新工作。移除只影响后续派工。</p><div id="agents"></div></section></main>
+</body></html>

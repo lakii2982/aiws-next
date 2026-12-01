@@ -290,6 +290,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Path | Responsibility |
 | --- | --- |
+| `src/workmode/plugin.ts`, `host.ts`, `tool.ts` | Opt-in DSH session permissions, work-controller tools and native child lifecycle |
+| `src/workmode/aiws.ts`, `bridge.ts`, `worker-tools.ts` | Standard Workspace receipts, real local Agent Bridge runs and attempt-scoped native file access |
+| `src/workmode/service.ts`, `store.ts`, `coordinator.ts`, `panel.ts` | Durable graph transitions, dispatch and collection of file versions, review and loopback task graph |
 | `src/index.ts` | Reads machine settings, starts the Runtime or Manager, and restarts when an account or desktop workspace mode changes |
 | `src/feishu-permission.ts` | Maps verified bot identities and missing application scopes to regional Feishu permission pages. |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
@@ -453,6 +456,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+| `tests/workmode/service.spec.ts`, `coordinator.spec.ts`, `workspace.spec.ts`, `panel.spec.ts`, `worker-tools.spec.ts`, `plugin.spec.ts` | Local graph rules, versioned readback, per-task web access and scoped child tools |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
