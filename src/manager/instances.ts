@@ -17,19 +17,57 @@ export const instanceHome = (directory: string, repositoryId: string): string =>
 interface InstanceOptions { enterprisePilot?: boolean }
 const PILOT_ENV_NAMES = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ',
   'SystemRoot', 'ComSpec', 'PATHEXT']
+/** The web launch token of a repository instance, parsed from its dedicated log (last `dsh web:` line). */
+export async function instanceWebToken(repository: Repository, directory: string): Promise<string | undefined> {
+  const file = join(directory, 'logs', `${repository.id}.log`)
+  const size = await lstat(file).then((info: { size: number }) => info.size, () => 0)
+  if (!size) return undefined
+  const handle = await open(file, 'r')
+  try {
+    const bytes = Buffer.alloc(Math.min(size, 65536))
+    await handle.read(bytes, 0, bytes.length, Math.max(0, size - bytes.length))
+    return [...bytes.toString('utf8').matchAll(/dsh web: http:\/\/[^\s]+\?token=([A-Za-z0-9_-]+)/g)].at(-1)?.[1]
+  } finally { await handle.close() }
+}
+/** Cookie handshakes per repository: the web server authenticates with a signed cookie from the launch URL's token. */
+const instanceCookies = new Map<string, string>()
+async function instanceCookie(repository: Repository, directory: string): Promise<string | undefined> {
+  const cached = instanceCookies.get(repository.id)
+  if (cached) return cached
+  const token = await instanceWebToken(repository, directory)
+  if (!token) return undefined
+  const response = await fetch(`http://127.0.0.1:${repository.port}/?token=${token}`, { redirect: 'manual', signal: AbortSignal.timeout(10_000) }).catch(() => undefined)
+  if (!response) return undefined
+  const pairs = typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : [response.headers.get('set-cookie') ?? '']
+  const cookie = pairs.filter(Boolean).map(value => value.split(';')[0]).join('; ')
+  if (cookie) instanceCookies.set(repository.id, cookie)
+  return cookie || undefined
+}
+
 function instanceEnvironment(repository: Repository, directory: string, options: InstanceOptions): NodeJS.ProcessEnv {
   const environment = options.enterprisePilot
     ? Object.fromEntries(PILOT_ENV_NAMES.map(name => [name, process.env[name]]))
     : process.env
   return { ...environment, DSH_HOME: instanceHome(directory, repository.id) }
 }
-export async function instanceRequest(repository: Repository, path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST'): Promise<unknown> {
-  const response = await fetch(`http://127.0.0.1:${repository.port}/orchestrator/instance/${path}`, {
-    method, headers: { authorization: `Bearer ${repository.token}`, 'content-type': 'application/json' },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000), redirect: 'error',
-  })
-  const result = await response.json() as { error?: string }
-  if (!response.ok) throw new Error(result.error ?? `Repository instance returned ${response.status}`)
+export async function instanceRequest(repository: Repository, path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', directory?: string): Promise<unknown> {
+  const attempt = async (cookie?: string): Promise<{ status: number; result: { error?: string } }> => {
+    const response = await fetch(`http://127.0.0.1:${repository.port}/orchestrator/instance/${path}`, {
+      method, headers: { authorization: `Bearer ${repository.token}`, 'content-type': 'application/json',
+        ...(cookie ? { cookie } : {}) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000), redirect: 'error',
+    })
+    return { status: response.status, result: await response.json() as { error?: string } }
+  }
+  let { status, result } = await attempt(directory ? await instanceCookie(repository, directory) : undefined)
+  // A stale or absent web cookie is refreshed once from the instance's current launch token, then the call retried.
+  if (status === 401 && directory) {
+    instanceCookies.delete(repository.id)
+    const cookie = await instanceCookie(repository, directory)
+    if (cookie) ({ status, result } = await attempt(cookie))
+  }
+  if (status === 401 || status === 403) throw new Error('Repository instance authorization failed')
+  if (status < 200 || status >= 300) throw new Error(result.error ?? `Repository instance returned ${status}`)
   return result
 }
 export interface InstanceHealth { pid: number; configured: boolean; paused?: boolean; state?: string; agent?: AgentProbe[]; enterprisePilot?: boolean }
@@ -46,8 +84,8 @@ const agentProbeOf = (value: unknown): AgentProbe | undefined => {
  * Reads the instance's authenticated health, including the probe of the agent CLIs its host can run. The probe is optional
  * so an older instance still reports health; readiness then says the agent state is unknown instead of inventing one.
  */
-export async function instanceHealth(repository: Repository): Promise<InstanceHealth> {
-  const health = await instanceRequest(repository, 'health') as InstanceHealth & { repositoryId: string }
+export async function instanceHealth(repository: Repository, directory?: string): Promise<InstanceHealth> {
+  const health = await instanceRequest(repository, 'health', undefined, 'GET', directory) as InstanceHealth & { repositoryId: string }
   if (health.repositoryId !== repository.id || !Number.isInteger(health.pid) || health.pid < 1) throw new Error('Unexpected repository instance')
   const agent = Array.isArray(health.agent) ? health.agent.map(agentProbeOf).filter((probe): probe is AgentProbe => !!probe) : undefined
   return { pid: health.pid, configured: health.configured, ...(typeof health.paused === 'boolean' ? { paused: health.paused } : {}), ...health.state !== undefined ? { state: health.state } : {},

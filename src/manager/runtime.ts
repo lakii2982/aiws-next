@@ -303,7 +303,7 @@ export class Manager {
   private refreshInstance(repository: Repository): Promise<InstanceHealth | undefined> {
     const running = this.probes.get(repository.id)
     if (running) return running
-    const probe = instanceHealth(repository).then(status => {
+    const probe = instanceHealth(repository, this.machine.stateDir).then(status => {
       const matches = this.pilotMatches(status)
       this.instances.set(repository.id, { online: true, configured: matches && status.configured, paused: status.paused, ...(status.state ? { state: status.state } : {}),
         ...(status.agent ? { agent: status.agent } : {}), ...(!matches ? { error: PILOT_MODE_MISMATCH } : {}) })
@@ -363,7 +363,7 @@ export class Manager {
         await Promise.all(items.map(async item => {
           const repository = eligible.get(item.repositoryId)!
           try {
-            await instanceRequest(repository, 'receive', { repositoryId: repository.id, trigger: item.trigger })
+            await instanceRequest(repository, 'receive', { repositoryId: repository.id, trigger: item.trigger }, 'POST', this.machine.stateDir)
             if (!this.closed) { this.store.delivered(item.id); progress = true }
           } catch (error) { if (!this.closed) { this.store.failed(item.id, errorText(error)); progress = true } }
         }))
@@ -372,7 +372,7 @@ export class Manager {
     } catch (error) { if (!this.closed) this.health.set('delivery', { state: 'error', detail: errorText(error) }) }
   }
   private async syncGroups(repository: Repository): Promise<void> {
-    const settings = await instanceRequest(repository, 'settings') as { sources: { id: string; revision: number; value: Record<string, unknown> }[] }
+    const settings = await instanceRequest(repository, 'settings', undefined, 'GET', this.machine.stateDir) as { sources: { id: string; revision: number; value: Record<string, unknown> }[] }
     const block = settings.sources.find(source => source.id === 'feishu')
     if (!block) throw new Error('The repository Feishu Source is not installed')
     const old = block.value as { enabled: boolean; config: FeishuConfig }
@@ -382,11 +382,11 @@ export class Manager {
     const desired = { ...policy.value, sources: { ...policy.value.sources,
       feishu: { ...policy.value.sources.feishu, allowed: [...new Set(botMembers.map(id => id.trim()).filter(Boolean))].map(id => ({ id })) },
       github: { ...policy.value.sources.github, allowed: [...new Set(repository.allowedGithub.map(githubLogin).filter(Boolean))].map(id => ({ id })) } } }
-    if (JSON.stringify(desired) !== JSON.stringify(policy.value)) await instanceRequest(repository, 'settings/policy', { revision: policy.revision, value: desired }, 'PUT')
+    if (JSON.stringify(desired) !== JSON.stringify(policy.value)) await instanceRequest(repository, 'settings/policy', { revision: policy.revision, value: desired }, 'PUT', this.machine.stateDir)
     const cli = this.availableBots(repository.id).length ? 'dsh-manager-bridge' : ''
     if (old.config.cli === cli && JSON.stringify(old.config.chats.map(chat => chat.chatId).sort()) === JSON.stringify(chats.sort())) return
     await instanceRequest(repository, 'settings/source:feishu', { revision: block.revision,
-      value: { ...old, config: { ...old.config, cli, chats: chats.map(chatId => ({ chatId, listen: 'mentions' })), directMessages: false, otherChats: 'none' } } }, 'PUT')
+      value: { ...old, config: { ...old.config, cli, chats: chats.map(chatId => ({ chatId, listen: 'mentions' })), directMessages: false, otherChats: 'none' } } }, 'PUT', this.machine.stateDir)
   }
   private view() {
     const repositories = this.store.repositories(), bindings = this.store.bindings(), counts = this.store.queueCounts()
@@ -588,7 +588,7 @@ export class Manager {
             const pending = this.store.queueCounts().filter(row => row.repositoryId === previous.repositoryId && row.botId === binding.botId && row.chatId === binding.chatId)
             if (pending.some(row => row.count)) throw new Error('Deliver or resolve queued messages before rebinding this group')
             const repository = this.store.repositories().find(repo => repo.id === previous.repositoryId)!
-            const tickets = await instanceRequest(repository, 'tickets?state=open&limit=1') as { items: unknown[] }
+            const tickets = await instanceRequest(repository, 'tickets?state=open&limit=1', undefined, 'GET', this.machine.stateDir) as { items: unknown[] }
             if (tickets.items.length) throw new Error('Finish or stop existing tickets before rebinding this group')
           }
         }
@@ -665,11 +665,11 @@ export class Manager {
         if (!repository) throw new Error('Repository not found')
         if (action[2] === 'tasks' && req.method === 'GET') {
           await this.assertPilotInstance(repository)
-          json(res, 200, await instanceRequest(repository, 'tickets?state=open&limit=50')); return
+          json(res, 200, await instanceRequest(repository, 'tickets?state=open&limit=50', undefined, 'GET', this.machine.stateDir)); return
         }
         if (req.method !== 'POST') throw new Error('POST required')
         if (action[2] === 'open') {
-          if (!this.pilotMatches(await instanceHealth(repository))) throw new Error(PILOT_MODE_MISMATCH)
+          if (!this.pilotMatches(await instanceHealth(repository, this.machine.stateDir))) throw new Error(PILOT_MODE_MISMATCH)
           json(res, 200, { url: await instanceUiUrl(repository, this.machine.stateDir) }); return
         }
         if (action[2] === 'start') {
@@ -727,7 +727,7 @@ export class Manager {
         } else if (action[2] === 'pause') {
           await this.assertPilotInstance(repository)
           const { paused } = z.object({ paused: z.boolean() }).parse(await body(req))
-          await instanceRequest(repository, 'executor/pause', { paused })
+          await instanceRequest(repository, 'executor/pause', { paused }, 'POST', this.machine.stateDir)
           const current = this.instances.get(repository.id)
           if (current) this.instances.set(repository.id, { ...current, paused })
         }

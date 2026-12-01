@@ -209,9 +209,9 @@ def start(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['start', 'stop', 'restart', 'status'])
-    parser.add_argument('--profile', default=os.environ.get('DSH_SUPERAGENT_PROFILE') or 'superagent',
+    parser.add_argument('--profile', default=os.environ.get('DSH_AIWS_NEXT_PROFILE') or os.environ.get('DSH_SUPERAGENT_PROFILE') or 'aiws-next',
                         help='DSH profile that loads aiws-next; its tmux session is dsh-<profile>.')
-    parser.add_argument('--url', default=os.environ.get('DSH_SUPERAGENT_URL') or 'http://127.0.0.1:3082',
+    parser.add_argument('--url', default=os.environ.get('DSH_AIWS_NEXT_URL') or os.environ.get('DSH_SUPERAGENT_URL') or 'http://127.0.0.1:3082',
                         help='Health-check URL; override after changing the profile port.')
     parser.add_argument('--timeout', type=float, default=60, help='Startup timeout in seconds.')
     parser.add_argument('--stop-timeout', type=float, default=300,
