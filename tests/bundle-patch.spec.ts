@@ -1,11 +1,31 @@
 /** The bundle's patch, read with the entry-list dialect DSH reads bundle patches with, and the agent preset it defines. */
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
+import { runInNewContext } from 'node:vm'
+import { build } from 'tsdown'
 import { expect, it } from 'vitest'
+import buildConfigs from '../tsdown.config.ts'
 import { ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
 
 import { WORK_CONTROLLER_PRESET } from '../src/workmode/plugin.ts'
+
+it('registers the packaged web client under the plugin name DSH requests', async () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const clientConfig = buildConfigs.find(config => config.platform === 'browser')
+  if (!clientConfig?.outDir) throw new Error('Missing browser output directory')
+  const entry = posix.relative(clientConfig.outDir, manifest.exports['./client'])
+  const bundles = await build({ ...clientConfig, config: false, clean: false, write: false, logLevel: 'silent' })
+  try {
+    const client = bundles.flatMap(bundle => bundle.chunks).find(chunk => chunk.fileName === entry)
+    if (client?.type !== 'chunk') throw new Error('Missing client entry declared in package.json')
+    const registrations: unknown[] = []
+    runInNewContext(client.code, { window: { __ModuleLoader__: { load: (entry: unknown) => registrations.push(entry) } } })
+    expect(registrations).toEqual([{ id: manifest.name, factory: expect.any(Function) }])
+  } finally {
+    await Promise.all(bundles.map(bundle => bundle[Symbol.asyncDispose]()))
+  }
+})
 
 interface Row { id?: string; name: string; disabled?: unknown; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
 /** The patch as DSH reads it: Cordis's include plugin parses `!!js` scalars, and applies the inserts to an entry list. */

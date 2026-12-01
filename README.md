@@ -25,7 +25,7 @@
 
 ## 本地试装包
 
-仓库根目录运行 `pnpm build` 和 `pnpm pack`，会得到 `aiws-next-0.2.0-local.1.tgz`。安装到用于试用的 DSH Web 配置时，用 `dsh plugin --profile <配置名> add <包的绝对路径>`。该配置的 `dsh.profile.bundles` 需包含 `aiws-next`。重新启动该配置后即可在新会话中选择工作主控。
+仓库根目录运行 `pnpm build` 和 `pnpm pack`，会得到 `aiws-next-0.2.0-local.2.tgz`。安装到用于试用的 DSH Web 配置时，用 `dsh plugin --profile <配置名> add <包的绝对路径>`。该配置的 `dsh.profile.bundles` 需包含 `aiws-next`。重新启动该配置后即可在新会话中选择工作主控。
 
 ## 给维护者
 
