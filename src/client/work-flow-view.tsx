@@ -59,7 +59,8 @@ export function WorkFlowView({ connection, sessionId }: { connection: Connection
     <style>{styles}</style>
     <header className="awf-header">
       <h2>{task?.snapshot.title ?? '任务流程图'}</h2>
-      {task && <p>{task.jid} · {task.snapshot.status}{task.snapshot.version > 0 && ` · v${task.snapshot.version}`}</p>}
+      {task && <p>{task.jid} · {task.snapshot.status}{task.snapshot.version > 0 && ` · v${task.snapshot.version}`}
+        {task.snapshot.nodes.length > 0 && ` · 共 ${task.snapshot.nodes.length} 步`}</p>}
     </header>
     {error && <div className="awf-notice" role="status"><p>{error}{flow && ' 当前显示上次同步的内容。'}</p>
       <button className="awf-action" type="button" onClick={retry}>重新读取</button></div>}

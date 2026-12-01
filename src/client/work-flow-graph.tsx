@@ -5,6 +5,7 @@ const CARD = { width: 184, height: 98, gapX: 28, gapY: 46, margin: 16 }
 
 /** Group parallel steps by the longest active dependency path. Replaced edges are history. */
 function layout({ nodes, edges }: PanelSnapshot) {
+  const byId = new Map(nodes.map(node => [node.id, node]))
   const successors = new Map(nodes.map(node => [node.id, [] as string[]]))
   const pending = new Map(nodes.map(node => [node.id, 0]))
   for (const edge of edges) {
@@ -35,15 +36,18 @@ function layout({ nodes, edges }: PanelSnapshot) {
       x: start + j * (CARD.width + CARD.gapX), y: CARD.margin + i * (CARD.height + CARD.gapY),
     }))
   })
-  return { points, width, height: CARD.margin * 2 + rows.length * (CARD.height + CARD.gapY) - CARD.gapY }
+  return { ordered: rows.flat().map(id => byId.get(id)!), points, width,
+    height: CARD.margin * 2 + rows.length * (CARD.height + CARD.gapY) - CARD.gapY }
 }
 
 export function WorkFlowGraph({ snapshot }: { snapshot: PanelSnapshot }) {
   const [chosen, choose] = useState<string>()
   const arrow = useId().replace(/:/g, '')
-  const { points, width, height } = useMemo(() => layout(snapshot), [snapshot])
-  const selected = snapshot.nodes.find(node => node.id === chosen)
-    ?? snapshot.nodes.find(node => node.status === 'running') ?? snapshot.nodes[0]
+  const { ordered, points, width, height } = useMemo(() => layout(snapshot), [snapshot])
+  const selected = ordered.find(node => node.id === chosen)
+    ?? ordered.find(node => node.status === 'running')
+    ?? ordered.find(node => node.status === 'queued' && node.label === '待开始')
+    ?? ordered[0]
   if (!selected) return null
   const names = new Map(snapshot.nodes.map(node => [node.id, node.title]))
   const inputs = snapshot.edges.filter(edge => edge.to === selected.id && edge.kind !== 'superseded')
@@ -73,7 +77,7 @@ export function WorkFlowGraph({ snapshot }: { snapshot: PanelSnapshot }) {
             return <path key={i} className="awf-edge" data-kind={edge.kind} d={d} markerEnd={`url(#${arrow})`} />
           })}
         </svg>
-        {snapshot.nodes.map(node => {
+        {ordered.map(node => {
           const point = points.get(node.id)!
           return <button key={node.id} type="button" className="awf-node" aria-pressed={node.id === selected.id}
             data-state={node.status} onClick={() => choose(node.id)}

@@ -7,6 +7,7 @@ import { apply, inject } from '../src/client/index.tsx'
 import { MANAGER_NAV_EVENT, MANAGER_ROUTE_KEY } from '../src/client/route.ts'
 import { zh } from '../src/client/locales.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import type { PanelSnapshot } from '../src/workmode/panel.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -89,6 +90,41 @@ it('only reads the flow when mounted, scopes each call to its current session an
     expect(unbound.container.textContent).not.toContain('JOB-0123')
     expect(call).toHaveBeenLastCalledWith('/api', 'aiwsFlow/snapshot', { args: { sessionId: 'new' } }, expect.any(AbortSignal))
   } finally { unbound.dispose() }
+})
+
+it('counts steps and opens the active or earliest available node in dependency order', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const snapshot: PanelSnapshot = {
+    title: '会议纪要', status: '等待下一步', version: 1,
+    nodes: ['accept', 'intel', 'classify'].map(id => ({
+      id, title: id, agent: 'DSH', source: 'DSH', status: 'queued', label: '等待前置',
+    })),
+    edges: [{ from: 'classify', to: 'intel' }, { from: 'intel', to: 'accept' }],
+  }
+  const call = vi.fn(async () => ({ ok: true, value: { state: 'bound', jid: 'JOB-0123', snapshot: structuredClone(snapshot) } }))
+  const { entries } = fixture([], call)
+  const flow = entries.find(entry => entry.options.id === 'aiws-work-flow')!
+  const view = await render(flow, flow.options.inject!('opened'))
+  try {
+    const details = () => view.container.querySelector('.awf-details h3')?.textContent
+    const refresh = () => act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+    expect(view.container.querySelector('.awf-header')?.textContent).toContain('共 3 步')
+    expect(details()).toBe('classify')
+    Object.assign(snapshot.nodes[2]!, { status: 'done', label: '已验收' })
+    Object.assign(snapshot.nodes[1]!, { label: '待开始' })
+    await refresh()
+    expect(details()).toBe('intel')
+    Object.assign(snapshot.nodes[0]!, { status: 'running', label: '执行中' })
+    await refresh()
+    expect(details()).toBe('accept')
+    const classify = view.container.querySelector<HTMLButtonElement>('.awf-node:first-of-type')!
+    await act(async () => { classify.click() })
+    await refresh()
+    expect(details()).toBe('classify')
+  } finally {
+    view.dispose()
+    vi.useRealTimers()
+  }
 })
 
 it('reads back add and remove results through the host RPC in the native settings entry', async () => {
