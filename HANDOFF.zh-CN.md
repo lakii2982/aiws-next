@@ -1,5 +1,7 @@
 # AIWS NEXT · 交接文档（给 Codex）
 
+> 本文保留拆分前的交接现场。现在的维护入口是独立仓库的 [README](README.md)，历史路径、服务状态和测试数量按交接时点理解。
+
 > 2026-12-01 · 上一棒：Claude（主会话）+ kimi/opencode/codex 三轨实现。
 > 本文档 = 接手说明 + **设计(000-005) vs 实现 全量对照**。规格原文在 `/Users/lakii2982/项目/AI Workspace/aiws_core/engine/docs/next/`。
 

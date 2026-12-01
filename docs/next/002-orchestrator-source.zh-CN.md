@@ -1,112 +1,261 @@
-# 002 · Orchestrator Source 与派生授权规格（DSH）v2
+# 002 · 谁可以派工、写入和停止任务
 
-> 状态：草案 v2 · 2026-11-30 · 上游：[000](000-ai-workbench.zh-CN.md) §3 · R2 修订：使命先建票后建、意图状态机、授权上限模型、撤销代次、supervisor 重试、流序号事实
-> 范围：DSH-SUPERAGENT 新增 orchestrator bundle。
+你只批准修改 A 仓库的说明文档。系统即使换了执行工具，也只能让下一位执行者做同一授权范围内的工作。你喊停后，有一台机器断线，卡片应显示“停止待确认”，直到它重新连上并确认旧进程已经退出。
 
-## 1. Source 定义与点火时序（R2 codex #8 修复）
+本篇规定谁能签发许可、请求怎样变成工单，以及引擎怎样记录结果。当前插件已有工单和评估流程；自动派工与撤销仍有未通过的场景。 [总体设计](000-ai-workbench.zh-CN.md) · [验证结果](m0-results.zh-CN.md)
 
-- kind `orchestrator`，专属 bot 身份；**普通模式 only**（enterprisePilot 启动即 setup problem 停用；M0 验证"普通允许 / 企业拒绝"两条路径）。
-- **四个时刻的次序**（R2 codex #8；不改 DSH「Eval accept 必建票」的领域铁律）：
+## 1. 编排器来源定义与四时刻执行边界
 
+### 1.1 来源身份与适用模式
+
+- **来源类型**：在 DSH 中注册为普通输入源类型 `orchestrator`（`Source kind = orchestrator`），拥有专属机器人（bot）身份。
+- **首发仅启用普通模式**：在企业策略模式（`enterprisePilot`）下，该来源启动时即上报配置问题（`setup problem`）并自动停用，不发起机器派工（企业模式中人类发起的根工单仍按既有策略正常受理）。M0 授权验证矩阵明确覆盖两类路径：企业模式下人类根工单按策略受理、机器来源停用；普通模式下机器请求分别验证允许与拒绝路径。
+
+### 1.2 从方案到写入：四个时刻（T1–T4）
+
+DSH 保持“评估接受（Eval accept）即建票”的既有规则，同时不允许未获许可的业务写入。一次使命启动分为四个时刻：
+
+```text
+T1 方案预览  飞书 Trigger → Eval（真人）→ 建立根 Ticket + Mandate（保持 DSH 原生行为不变）
+            → 根 Worker 以「只读预检」形态启动：仅采集只读信息，不持写工具、不执行写工作区的 prepare 命令
+            → 持有规划租约的规划器（planner）基于预检信息起草并定稿执行方案
+T2 方案落地  输出飞书 L1 执行方案卡（出卡仅作展示，不经过派工授权检查），持久化方案版本号 contract_version
+T3 允许执行  执行许可生效 → 写入入口核验「本版方案已获许可」→ 根 Worker 动态获得写工具权限
+T4 首次写入  任何业务写入都只能在 T3 之后发生；根 Worker 与规划器后续派单均以此为界
 ```
-T1 合同预览  飞书 Trigger → Eval(人) → 根 Ticket + Mandate（DSH 原生行为不变）
-             → 根 Worker 以「规划只读」形态启动：起草合同、预检；无写工具
-T2 合同落地  L1 作战合同卡（出卡不过派工闸门）
-T3 执行许可  点火(倒计时/显式) → 写入口校验「本版合同已许可」→ 根 Worker 获得写工具
-T4 首次写入  只在 T3 之后可能发生；根 Worker 与 planner 派单均以此为界
-```
 
-- **合同由 planner（持租约）起草与定稿**；根 Worker 在 T1 只做**只读预检采集**（只读文件视图、不执行任何 prepare 写操作），其产出作为 planner 输入——避免"起草者与拆单者割裂"（R3 antigravity）。
-- 根 Worker 的写工具按许可**动态授予**（规划态预设无写工具；点火是唯一许可入口）；倒计时到点与人同刻改/停**争同一合同版本号**，单次结果 + 回执为准。
-- **可逆类自动点火（v6 用户裁定）**：Policy 可配置自动点火——可逆类使命（独立 worktree + 本地写 + 本地检查）T2 合同卡为**通知**，T3 立即生效：无等待窗、无宽限窗、无重启补发问题（点火即发车，不存在 pending 点火态）；**门控类**（发布/合并/删除/共享工作区/跨 >2 仓）保持四时刻显式批准。
-- **T4 写入口逐点验证**：会话工具守卫、CLI 启动/续跑、交付、子意图提交——全部校验"本版合同已许可 + 当前代次"；恢复与重放同样过检（R3 codex 回归2）。
-- 子节点意图仍走 orchestrator Source → Eval(派生授权) → 子 Ticket（§2）。
+必须遵守的边界：
 
-## 2. 意图契约与生命周期
+1. **方案起草与定稿归属**：执行方案由持有规划租约的**规划器（planner）起草与定稿**；根 Worker 在 T1 只在只读文件视图上做预检采集（绝不执行任何改写工作区的 `prepare` 准备命令），采集结果作为规划器输入，避免起草人与拆解人割裂。
+2. **动态授写与版本竞争**：根 Worker 初始没有写工具，T3 执行许可是唯一的授权入口。若开始执行（或受控使命定时生效）、用户修改方案、用户停止使命同时到达，系统在同一事务内比较**同一方案版本号（`contract_version`）**：只有一个操作和回执生效，其余返回“方案已变更”。
+3. **v6 产品裁定——可逆工作立即执行，外部影响操作保持人工批准**：
+   - **可逆类工作**（独立 worktree + 本地写入 + 本地检查）：策略允许自动立即生效。T2 执行方案卡作为“我将这样做”的**通知**（开始后 30 秒内出现），T3 立即生效——**取消倒计时、取消宽限窗、取消信任期**，不存在待确认挂起态，也没有重启补发问题；用户随时可以插话改道或停止。
+   - **有外部影响的受控类工作**（发布、合并、删除、共享工作区、或跨超过 2 个仓库）：保留完整 T1–T4 **显式真人批准**流程，未获真人明确授权绝不进入 T3/T4。
+4. **T4 写入口逐点核验**：任何可能改变文件或外部状态的入口——**会话工具守卫、外部 CLI 启动与续跑、交付工具（如推送/建 PR）、子意图提交**——都必须验证“**本版方案已获许可 + 当前代次有效**”。崩溃恢复与事件重放也不能绕过此检查。
+5. **子节点派工路径**：所有子节点任务一律走 `orchestrator Source → Eval（派生授权检查）→ 子 Ticket`（详见 §2、§3）。
+
+## 2. 建票意图契约、状态机与查询重新查询
+
+### 2.1 建票意图与去重规则
+
+规划器需要为某个任务图节点创建 DSH 工单时，发出的建票意图结构如下：
 
 ```json
-{"intent_id": "I-<hash(mission_id,node_id,ticket_gen)>", "digest": "<归一化载荷 hash>",
- "mission_id": "JOB-3", "node_id": "JOB-9", "ticket_gen": 1,
- "node": {...}, "auth": {"grant_ref": "G-…", "root_ticket": "T-9"}}
+{
+  "intent_id": "I-<hash(mission_id,node_id,ticket_gen)>",
+  "digest": "<归一化载荷 hash>",
+  "mission_id": "JOB-3",
+  "node_id": "JOB-9",
+  "ticket_gen": 1,
+  "node": {},
+  "auth": {
+    "grant_ref": "G-7",
+    "root_ticket": "T-9"
+  }
+}
 ```
 
-- **ticket_gen = 建票代次**：仅当需要**新票**时递增（范围/授权变化）；同票换将与重试**不递增、不新建票**（走 §6 命令）——建票 ID 与意图 ID 不被重试复用，杜绝"一次失败既换 Assignment 又另开票"（R3 codex 回归3）。不是 graph_revision：无关改图不误伤意图。
-- 适配器发送前**断言 payload 归一化一致**（同 intent_id 必同 digest），且**归一化摘要在 DSH 入域事务内持久比对**（实测：Intake 同 ID 异载荷会静默 duplicate——适配器侧断言之外，接收端必须在入域事务比摘要：同键同载荷回放原回执，同键异载荷拒绝，R3 codex 回归3）。
-- 映射：`intent_id → Trigger.id → threads[0]`（一意图一票，mission 只作**不路由**的 Correlation 元数据，防订阅扇出）。
+四条必须遵守的标识与幂等规则：
 
-**意图状态机（AIWS 侧，`query_intent` 读取）**：
+1. **`ticket_gen`（建票代次）只标识新工单**：只有当任务范围或授权扩大、**确实需要新建一张工单**时才递增 `ticket_gen`。在原工单上重试或更换执行者**绝不递增 `ticket_gen`、绝不新建工单**（一律走 §6 的同票受控命令），彻底避免“一次失败既在原票换人又另开新票”。同时，`ticket_gen` 不使用任务图版本号 `graph_revision`，确保无关节点改图不会误伤已发出的建票意图。
+2. **发送端与接收端双重摘要核对**：
+   - 适配器发送前必须核对同一 `intent_id` 对应的归一化载荷摘要（`digest`）完全一致；
+   - **接收端必须在 DSH 入域事务内持久化比对归一化摘要**（M0 E3.1 已实测现有 DSH Intake 对同 ID 异载荷会静默当作 `duplicate`）：同一 `intent_id` 且同摘要，幂等返回原回执；同一 `intent_id` 但异摘要，直接拒绝报错。
+3. **一意图一票的路由映射**：`intent_id → Trigger.id → threads[0]`。每个建票意图独占一条主 Thread，避免同一使命下的多个节点在同一个 Thread 上被 Eval 合并成一张票；`mission_id` 仅作为**不参与路由**的关联元数据（Correlation），防止沿订阅关系意外扇出。
+4. **重投返回当前真实可执行性**：重复投递或查询同一意图时，返回必须同时说明“历史上是否建过工单（工单号）”以及“该工单**当前**是否仍可执行（当前 `stage`、当前 `Assignment`、是否已被停止或撤销）”，**严禁用历史上的 `accepted` 记录复活已经停止或撤销的旧授权**。
 
+### 2.2 意图状态机（AIWS 侧，由 `query_intent` 读取）
+
+意图在使命存储侧维护 6 个业务状态：
+
+```text
+submitted ──→ accepted(ticket_id)     # 已受理建票（后续执行生命周期见 003）
+          ├──→ filtered(code)          # 终态：被准入策略过滤，附审计代码
+          ├──→ rejected(code)          # 终态：被明确拒绝，附审计代码
+          ├──→ needs_human(expansion)  # 超出根授权上限待人工扩权（AIWS 记录 + L2 决策卡，不是 DSH DecisionKind）
+          └──→ unknown                 # 状态不明：查不到 ≠ 失败，严禁换新 intent_id 重投
 ```
-submitted → accepted(ticket_id) → [ticket 生命周期见 003]
-          → filtered(code)          # 终态，带审计
-          → rejected(code)          # 终态
-          → needs_human(expansion)  # 待扩权（AIWS 记录 + L2 卡，非 DSH DecisionKind）
-          → unknown                 # 查询不到 ≠ 失败，不改 ID 重投
-query_intent 返回须区分：已存待评 / 超时终结 / 重评中 / 查无记录 / 查询不可用——五者处置不同（R3 codex 回归3）
-policyChanged 重评：产生新 evaluation epoch，旧 unavailable 不终结新评估；回包含有序裁决历史
-```
 
-重投纪律：同 intent 重投返回"历史票 + **当前**是否可执行"（stage/当前 Assignment），**绝不用历史 accept 复活旧授权**。
+### 2.3 `query_intent` 必须区分的 5 种查询结果
 
-## 3. 派生授权（v2：根 grant 是上限，不是身份）
+调用方因超时、崩溃重启或回执丢失查询意图结果时，必须区分以下 5 种情形；每种有不同处置：
 
-**Grant 结构**（随使命登记，AIWS 持久化，签发人=授权飞书用户）：
+| 查询情形 | 真实含义（实际态 / 未知态） | 系统处置规则 |
+|---|---|---|
+| **1. 已存待评** | DSH 已保存该 Trigger，正在队列中等待或正在评估 | 继续等待评估结果，不重投 |
+| **2. 超时终结** | 评估超过时限并已记录终结（`unavailable(timeout)`） | 按评估终结处理，结合策略决定是否后续重排 |
+| **3. 重评中** | 策略变更（`policyChanged`）触发了新的评估代次（evaluation epoch） | **旧的 `unavailable` 裁决不得终结这次新评估**；回包必须附带按序排列的完整裁决历史，以最新活跃代次为准 |
+| **4. 查无记录** | 查询通路本身健康，但 DSH 中确实未找到该 Trigger | 确认尚未入域，可按**原 `intent_id` 与原载荷**安全补投 |
+| **5. 查询不可用** | 网络断开、目标进程不可达或接口故障，无法完成查询 | 归为传输未知（`unknown`），**绝不等同于“没有记录”或“业务失败”**，严禁换新 ID 重投，等待通路恢复后重试查询 |
+
+## 3. 派生授权上限、扩权处理与跨实例撤销
+
+### 3.1 根授权结构（`Grant`）
+
+每项使命在登记时都会在使命存储中持久化一份由授权飞书真人签发的根授权对象（`Grant`）：
 
 ```json
-{"grant_id": "G-7", "operator": "feishu:ou_…", "root_ticket": "T-9",
- "repos": ["aiws_core"], "paths": ["engine/aiws/**"],
- "actions": {"read": true, "write_local": true, "create_pr": true, "publish": false},
- "budgets": {"attempts": 12, "wall_clock_h": 48, "tokens_est": 800000},
- "machine_retry": true, "stop_rights": ["requester", "policy:admins"]}
+{
+  "grant_id": "G-7",
+  "operator": "feishu:ou_…",
+  "root_ticket": "T-9",
+  "repos": ["aiws_core"],
+  "paths": ["engine/aiws/**"],
+  "actions": {
+    "read": true,
+    "write_local": true,
+    "create_pr": true,
+    "publish": false
+  },
+  "budgets": {
+    "attempts": 12,
+    "wall_clock_h": 48,
+    "tokens_est": 800000
+  },
+  "machine_retry": true,
+  "stop_rights": ["requester", "policy:admins"]
+}
 ```
 
-- **子票的 strength 由本次 Eval gate 决定**（orchestrator bot 至多 inferred），根 grant 只约束**上限**：动作权限包含、路径收窄（空路径=继承根，根空=整仓但不外扩）、预算不超、仓库属于授权集、Policy 版本仍持有（R2 codex #4）。
-- 目标 Engine 侧**物化**：结构化 paths → DSH ticket 路径范围；actions → 工具/写入权限位；budgets → 子票预算。
-- 不通过 → **按自治阶梯处理（v6）**：① **先缩范围**——planner 重规划出 grant 内可达的方案（自解）；② 无解 → **支线挂起**（不阻塞整体），扩权请求**聚合**进下一聚合窗口；③ 仅当全图阻塞才即时 `needs_human`（L2 卡发根会话）。人批准 → **新 grant** + 新意图（ticket_gen+1）；拒绝 → 支线保持挂起并记录，不重复打扰。
-- **撤销代次**：`stop_mission(root)` 写 mission 撤销代次（AIWS 权威）。各 DSH 实例（每仓独立 stateDir，停单**不是单库事务**）幂等接收停工意图：`stopping → stopped` 需**实例确认**；离线实例显示"停止待确认"，不向用户谎称已停。撤销通知同时**撤回在途执行者的写能力并终止在途写者**（普通模式现行 guard 不做逐写复核——撤销必须主动撤工具 + 终止，R3 codex 回归4）；`stopped` 仅在宿主确认旧写者退出后置位；恢复 launch 前先同步撤销代次；已自然结束、可被人跟进唤醒的子票同样复核代次。执行前在五个点复核代次：准入、启动、恢复、机器重试、交权。
-- 停权：根会话中 grant.stop_rights 定义的人（发起人 + policy:admins）；群的无关成员无权停。
+字段补充说明：
+- `paths`（路径规范化要求）：R3 代码核实表明，DSH 现有目录前缀包含检查不能直接匹配 `engine/aiws/**` 这类通配符（实测 `covers("engine/aiws/**", "engine/aiws/jobs.py")` 为假）。因此实际实现时，`paths` 须存为规范化路径前缀，或由可信目标端展开解析后再做包含校验。
+- `budgets`（预算维度口径）：`attempts`（总尝试次数）与 `wall_clock_h`（最长墙钟时长）为可计量的硬上限维度；`tokens_est` 在 M3 及以后仅作软预留参考，不作为硬拦截额度（与 [003-planner-loop.zh-CN.md](003-planner-loop.zh-CN.md) §7、[004-pool-registry.zh-CN.md](004-pool-registry.zh-CN.md) §5 一致）。
 
-## 4. 根票联动
+### 3.2 根授权只作上限，不传递人类身份
 
-- 根票持有原 bot/群/话题/消息 ID；仅根票回原群；子票 Attention 转达卡携带 `attention_id + 子票 + graph_revision`，答复经可信回调解析到**当前**待答项——歧义（同话题多待答）不改状态（R2 codex #8）。
-- 人停根票：§3 撤销代次 + `stop_mission` 窄命令；`ended.by=human, outcome=stopped`；恢复投递、迟到意图、机器重试均先验代次。
+- **授权强度由本次准入评估决定**：子工单的授权强度（`strength`）取决于本次 Eval 准入检查——`orchestrator` 机器人身份**至多获得 `inferred`**，绝不继承人类根工单的显式身份强度。
+- **根授权上限核验条件**：目标 Engine 必须校验子请求完全落在根授权上限内：
+  1. **动作权限包含**：子请求所需动作（`actions`）必须是根授权允许动作的子集（例如 `publish=false` 时，任何子票都不得获得发布权）；
+  2. **路径范围收窄**：子请求的路径（`paths`）必须包含于根授权路径之内（子路径为空表示继承根路径；根路径为空表示允许该仓库整仓，但绝不外扩到未授权仓库）；
+  3. **预算不超上限**：子请求申请的预算不得超出根授权剩余预算上限；
+  4. **仓库属于授权集**：目标仓库必须在根授权 `repos` 列表之内；
+  5. **策略版本仍有效**：签发根授权时所依据的 Policy 版本当前仍然有效持有。
+  > **实施前需要确认一项规则。** 原验收清单要求进行六项检查，正文只明确列出了以上五项。请在固定授权接口前补齐第六项或订正数量，并保留下一节单独规定的撤销检查。
+- **目标端物化**：校验通过后，由可信目标 Engine 将结构化授权物化为子工单的实际限制：`paths` 物化为工单路径范围，`actions` 物化为工具与写入权限位，`budgets` 物化为子工单预算，绝不把纯文本 `Mandate.scope` 直接原样赋权。
 
-## 5. DSH→AIWS 事实（v2：Store 事务内分配流序号）
+### 3.3 超出上限时的扩权流程（按 v6 自治阶梯）
 
-- 新增域事件在**事实发生处**打点：`report.final / attention.set / attention.cleared / ticket.stage_changed / ticket.ended`。
-- 事实与**流序号**在 DSH Store **原事务内**持久化（每聚合一条流）；Effects 仅负责投递，携带 `(实例, 聚合, 流序号)`，同 key 不覆盖不同事实。
-- AIWS 侧：**先持久化事实 + 去重回执 + 连续水位再 ACK**；收到 7、9 → 水位停 7，补 8 后前进；迟到旧代进历史桶；`gap_pull(fact_stream, after_seq)` 补拉；实例重建后上报新实例标识并标注缺口。
-- 普通关票只发 `ticket.ended`，**不假设必有 `assignment.ended`**；同一 Assignment 的多次 Report、已清除 Attention 均可在事实历史 API 回读（R2 codex #6）。
-- `report_event` ACK = `{txn, received_seq, watermark}`（连续水位）；**M2 最小挂钩点**：Report 落库、Attention 增/删/替换（含关票清除）、stage 变化——同一 Store 事务内分配流内 seq、插入不可覆盖的事实行、以 fact_id 入 Effects，提交后发送；Effects 行可删，**历史以事实行为准**（R3 codex 回归6）。
-- 飞书 `sent/dropped` 与 AIWS 入账 ACK 互相独立。
+当某个子任务所需权限超出当前根授权上限时，按以下三级阶梯处理，尽量少打扰操作人：
 
-## 6. 机器重试与换将窄命令（v2：supervisor 调用）
+1. **先自主缩小范围**：规划器先尝试重新拆解，寻找在现有根授权内就能完成的替代方案；
+2. **无法自解则支线挂起并聚合**：若该支线无法在现有权限内完成、但不阻塞整个使命，则先将该支线标为挂起，其余支线照常推进，扩权请求聚合到下一个汇总窗口；
+3. **仅全图阻塞时即时请示**：只有整个使命都卡住无法推进时，才即时将意图置为 `needs_human`，由根会话发出 L2 扩权决策卡。
 
-- `retry_assignment(ticket, expected_assignment_id, request_id, evidence)`——**同执行者重试**（不新建票）。
-- `reassign_assignment(ticket, expected_assignment_id, executor, request_id, evidence)`——**同票换将**（目标执行者进命令，不是事后事件；R3 codex 回归3）。
-- **调用方 = 宿主侧受信 supervisor**：身份由宿主绑定记录提供（实例/票/代次/失败证据），Engine 在替换事务内核对当前代、人停、最新输入、grant 的 `machine_retry` 与剩余额度；`permission` 与 `assignmentId` 都不能单独证明 supervisor 身份（R3 codex 回归5）。
-- 前置：当前 Assignment 未 ended 且最新 Report ∈ {failed}，或宿主超时证据（受管 CLI 运行计时器的 `AgentRun(timeout)` / 停止回执——DSH **没有**通用 timed_out Report，R3 codex）；旧执行进程已确认退出；提交后回执丢失时，重试请求先取回原新代 ID。
-- 幂等：request_id；`ended.by=human` 永不重试/换将。
+人工处理结果：
+- 真人批准 → 签发一份**新的 `Grant`**，并以 `ticket_gen + 1` 提交新建票意图；
+- 真人拒绝 → 该支线保持挂起并记录原因，不再重复打扰。
 
-## 7. 事件命名映射（唯一表，跨文档引用）
+### 3.4 跨实例撤销、在途撤权与 5 个检查点
 
-| DSH 源事件 | AIWS 事实 `type` | actor | 关键载荷 |
-|---|---|---|---|
-| ticket.created | `intent_dispatched`（票已建） | adapter | ticket_id, intent_id |
-| assignment started | `claim` | adapter | assignment_id |
-| report.final | `report_received` | adapter | 结论, checks, usage |
-| ticket.stage_changed | 由 stage 投影（不单独落事实，映射为 `attention_set/cleared` 或 `completed`） | adapter | stage |
-| attention.set / cleared | `attention_set` / `attention_cleared` | system（AIWS 派生） | attention_id, 压缩问题 |
-| ticket.ended | `report_received`（附 outcome）→ 节点**转 review**；**不直接映射 completed**（验收三条件核对在 003 §5） | adapter | reason |
-| 心跳 | `heartbeat` | adapter | 窗口 |
+当有权停止使命的人员（仅限根会话 `grant.stop_rights` 定义的 `requester` 发起人与 `policy:admins` 管理员；群聊中其他无关成员无权停止）发出停止指令时：
 
-（M2 只实现加粗必需项；其余随里程碑。）
+1. **权威写入撤销代次**：调用 `stop_mission(root)` 在权威存储 AIWS 中递增并持久化该使命的撤销代次。
+2. **跨实例异步停工与诚实展示**：因为每个仓库对应的 DSH 实例有各自独立的状态目录（`stateDir`）与数据库，**跨实例停工不是单库原子事务**。各实例幂等接收停工意图，从 `stopping` 变为 `stopped` 必须以**实例确认**为准：
+   - 离线或失联的实例在尚未回报确认前，界面必须如实显示“**停止待确认**”，活跃写者数不得归零，**绝不向操作人谎称已全部停止**；
+   - 实例重启或重连后，**在恢复拉起（`launch`）任何遗留工单之前，必须先同步最新撤销代次**；
+   - 已经自然结束、后续可能被人跟进消息重新唤醒的子工单，恢复前同样必须复核撤销代次。
+3. **在途执行者的主动撤权与终止**：普通模式现有守卫不做逐次写入复核，运行中的执行者可能停留在同一回合而不再经过新的准入检查。因此撤销通知到达在线实例后，必须同时**主动撤回在途执行者的写工具权限，并终止在途写入进程**（覆盖 Worker、后台任务与外部 CLI 运行）；**只有宿主确认所有旧写者均已退出后，才能将状态置为 `stopped`**。
+4. **执行前复核撤销代次的 5 个检查点**：
+   1. **准入**：新子意图进入 Eval 准入检查时；
+   2. **启动**：准备启动 Worker 会话或拉起外部 CLI 执行进程前；
+   3. **恢复**：实例断连重连、重启恢复未完成工单，或对已自然结束子工单响应人工跟进前；
+   4. **机器重试**：执行同工单重试（`retry_assignment`）或同工单更换执行者（`reassign_assignment`）前；
+   5. **交权**：旧写者退出后，将写入权限移交给新执行者或新代次前。
 
-## 8. 测试清单
+## 4. 根工单联动、跨仓答复路由与人工停止
 
-1. 点火时序（T1–T4）：T1 根票照建、根 Worker 只读预检（无写工具、不执行 prepare 写操作）；T2 合同由 planner 定稿并持久化 `contract_version`；T3 许可后写工具生效；T4 前所有写入口验证许可与代次；倒计时与改/停争同一合同版本（时间线断言）。
-2. 意图状态机：六态转换 + policyChanged 重评 + 历史 accept 不复活。
-3. 授权：根上限六检；strength 由 gate；物化路径/动作/预算正确；扩权全流程。
-4. 撤销：多实例（在线/离线各一），离线显示"停止待确认"，恢复后补确认；五复核点逐一注入。
-5. 事实：流序号连续水位（7、9→等 8）、重放、gap_pull、实例重建。
-6. 重试：failed/timed_out 可重试、上一条报告未落不得重试、人停拒绝、旧进程未退出拒绝。
+- **对外统一由根工单回复**：根工单保存原始的 `bot`、群聊、话题与消息编号，**只有根工单可以向原飞书群发送进展汇总与决策请求**，跨仓子工单不直接向原群发言。
+- **跨仓子工单的待答转达与防歧义规则**：
+  - 当子工单触发 `Attention` 需要真人处理时，由根工单转达，卡片/回调载荷必须绑定三元组 **`attention_id` + 子工单编号 + `graph_revision`**。
+  - 真人答复必须经可信回调或明确目标解析到**当前唯一**的待答项；如果同一话题内同时存在多个待答项导致无法唯一归属（存在歧义），系统**绝不修改任何状态**，保持待决等待明确指定，防止误批。
+- **人工停止根工单**：统一走 §3.4 的撤销代次机制与专用命令 `stop_mission`，在运行时记录为 `ended.by=human, outcome=stopped`。后续任何恢复投递、迟到建票意图或机器重试，都必须先核对撤销代次，已被人工停止的使命一律拦截。
+
+## 5. 从运行时到使命存储的事实流水与连续确认进度
+
+### 5.1 不能只靠通知队列对账
+
+DSH 既有的 `Effects` 是面向投递的任务队列，相同键会覆盖且投递成功后即删除（M0 E3.3 实测表明，五次连续的报告与问题变更仅产生 `1 / 1 / 0 / 1 / 2` 个 Effects 键，远少于应记录的 `3 / 3 / 2 / 2 / 4` 条独立事实）。因此必须把“事实持久化”和“异步投递”拆开：
+
+- **五个新增领域事件（在事实发生处记录）**：`report.final`、`attention.set`、`attention.cleared`、`ticket.stage_changed`、`ticket.ended`。
+- **原事务内分号与持久化**：在 DSH Store 的**原业务事务内**，按每条聚合流 `(实例, 聚合类型, 聚合ID)` 分配单调递增的流序号，写入**不可覆盖的事实行**；同时以 `fact_id` 为独立键写入 `Effects` 队列（同一键绝不覆盖不同事实），事务提交后再由 `Effects` 负责异步投递。投递成功后 `Effects` 行可删除，**历史重新查询一律以持久事实行为准**。
+- **M2 最小挂钩点**：① Report 落库；② Attention 新增、删除与替换（包含关票时自动清除 Attention）；③ `stage` 变化。三处均在原 Store 事务内完成流内分号、插入不可覆盖事实行、以 `fact_id` 入队 `Effects`。
+
+### 5.2 接收、连续确认与缺口补拉
+
+- **先保存，再由 `report_event` 返回确认回执（ACK）**：AIWS 收到事实时，必须在同一本地提交内持久化事实内容、去重回执与**已连续收到的最后一条记录序号（`watermark`）**，然后才返回确认：`{txn, received_seq, watermark}`。
+- **乱序接收与补拉规则**：
+  - 例如当前连续确认进度为 `6`，随后按 `7 → 9` 顺序到达（缺 `8`）：AIWS 会持久化 `7` 和 `9`，但 `watermark` **停留在 `7`**；直到序号 `8` 补齐并保存后，`watermark` 才前进到 `9`。
+  - 迟到的旧代次记录归入历史桶，不覆写当前状态。
+  - 缺口主动补拉接口：`gap_pull(fact_stream, after_seq)`（M2 阶段先明确呈现缺口并阻止依赖缺失事实的推进，主动补拉在 M3/M4 启用）。若源端实例重建导致旧流历史丢失，必须上报新的实例标识并显式标注不可恢复的缺口。
+- **两条重要事实边界**：
+  1. 普通关票只发出 `ticket.ended`，**不能假设必然先发或伴随 `assignment.ended`**；同一 `Assignment` 下的多次 `Report` 以及已被清除的 `Attention`，均须可通过事实历史接口完整重新查询。
+  2. 飞书消息通道的 `sent` / `dropped` 回执与 AIWS 的事实入账 ACK **相互独立**，互不替代。
+
+## 6. 受控的机器重试与同工单更换执行者
+
+当一次执行尝试失败或超时，需要原工单内重试或更换另一位执行者接手时，**不新建工单**，而是通过两条受控专用命令在原工单内推进新的 `Assignment` 代次：
+
+- **同执行者重试**：`retry_assignment(ticket, expected_assignment_id, request_id, evidence)`
+- **同工单更换执行者**：`reassign_assignment(ticket, expected_assignment_id, executor, request_id, evidence)`（目标执行者作为命令显式参数传入，不能只靠事后补记一条切换事件）
+
+### 6.1 调用身份与事务核对
+
+- **唯一合法调用方：宿主的受信监督组件（`supervisor`）**：宿主的绑定记录直接提供调用身份和上下文（实例、工单、当前代次、失败/超时证据）。**模型不能自行声明或选择调用身份**；仅凭 CLI 工具的 `permission` 或 `assignmentId` 也不能证明 supervisor 身份。
+- **Engine 替换事务内统一核对**：在创建新代次的同一事务中，核对当前代次等于 `expected_assignment_id`、工单未被人工停止、不存在尚未处理的更晚人工输入、`grant.machine_retry` 为真且剩余预算充足。
+
+### 6.2 必须同时满足的前置条件与幂等保护
+
+1. **合法失败或超时证据**：当前 `Assignment` 尚未进入 `ended`，且满足以下两者之一：
+   - 最新 `Report` 状态为 `failed`（在 DSH 中，`failed` 报告落库后 `Assignment` 仍保持 `running`）；或
+   - 具备宿主侧超时证据——即受管 CLI 运行计时器产生的 `AgentRun(timeout)` 或停止回执（**DSH 原生没有通用的 `timed_out` Report**，不能依赖不存在的报告类型）。
+2. **旧进程必须已确认退出**：在宿主确认旧执行进程已完全退出之前，绝不创建新代次或移交写权；同时，旧执行者迟到的报告必须在报告写入事务中核对代次，防止覆写新代次结果或篡改 PR 归属（M0 E3.2 已复现该风险）。
+3. **幂等与人工停止禁令**：
+   - 以 `request_id` 保证幂等：若替换已提交但回执在传输中丢失，重放同一 `request_id` 时直接返回已生成的原新代次 ID（避免后续新代次再失败时同一请求又建出第三代）。
+   - 凡已被人工停止（`ended.by=human`）的工单，**永远拒绝机器重试与更换执行者**。
+
+## 7. 跨文档唯一事件命名映射表
+
+本表作为 000–005 各规格共用的源事件映射表，明确 DSH 运行时事件如何映射为 AIWS 使命存储事实：
+
+| DSH 源事件（正式名） | AIWS 事实 `type` | 入账角色（`actor`） | 关键载荷 | 关键边界与说明 |
+|---|---|---|---|---|
+| `ticket.created` | `intent_dispatched`（工单已建） | `adapter` | `ticket_id`, `intent_id` | 人类发起的根工单无子 `intent_id`，需兼容空值 |
+| `assignment.started`（原表写作 `assignment started`） | `claim` | `adapter` | `assignment_id` | 标记执行代次已启动 |
+| `report.final` | `report_received` | `adapter` | 结论、`checks`、`usage` | `usage` 仅受治理 CLI 具备，缺失即如实记为空 |
+| `ticket.stage_changed` | 原表注：由 `stage` 投影（不单独落事实，映射为 `attention_set`/`attention_cleared` 或 `completed`） | `adapter` | `stage` | **【需复核项】**：原表此处仍留有“或 `completed`”表述，与下行及 [003-planner-loop.zh-CN.md](003-planner-loop.zh-CN.md) §5 要求“不得绕过验收三条件直接推进 `completed`”冲突，且 §5 已将 `stage` 变化列为 M2 事实挂钩点，实现冻结前须统一为不直接映射 `completed` |
+| `attention.set` / `attention.cleared` | `attention_set` / `attention_cleared` | `system`（AIWS 派生） | `attention_id`、压缩问题 | 包含关票时自动清除的 Attention |
+| `ticket.ended` | `report_received`（附 `outcome`）→ 节点**转为 `review`**；**严禁直接映射为 `completed`** | `adapter` | `reason` | 只有通过 AIWS 验收三条件核对（受权审核人结论 + 当前 attempt 受检哈希 + 必要发布成功状态，见 [003-planner-loop.zh-CN.md](003-planner-loop.zh-CN.md) §5）才推进 `completed` 并解锁下游；验收缺项采纳不自动授予发布权限 |
+| 心跳（适配器采集） | `heartbeat` | `adapter` | 时间窗口 | 用于进程存活判定，事件静默不等于进程死亡 |
+
+> **【需复核项 · 原表 M2 范围脚注】**：原稿在表下附注“M2 只实现加粗必需项；其余随里程碑”，但原表未对具体行名做加粗标记（仅在 `ticket.ended` 行加粗了“转 review / 不直接映射 completed”）。结合 §5 已明确的 M2 最小挂钩点（Report 落库、Attention 增删替换含关票清除、stage 变化）以及 M2 最小闭环需求，冻结实现前须明确逐行标出 M2 必需项。
+
+## 8. 验收测试清单
+
+以下 6 组用例全部通过且结果可从公开接口与持久化记录重新查询，方可冻结本规格涉及的运行时写契约（M0 E1/E3 已标记相关机制缺失，须在实现补齐后重新跑通）：
+
+1. **四时刻执行边界（T1–T4）与方案版本竞争**：
+   - T1 建立根工单后，根 Worker 仅做只读预检（无写工具、不执行写工作区的 `prepare` 操作），此时发起文件写、shell 写、交付、子派工全部被拒并有审计记录；
+   - T2 执行方案由持有租约的规划器定稿并持久化 `contract_version`；
+   - T3 执行许可生效后（可逆类自动立即生效；受控类经真人批准生效），仅当版授权范围内的写入动作成功；
+   - T4 前全部写入入口（会话工具守卫、CLI 启动/续跑、交付、子意图）均验证“当版许可 + 当前代次”；
+   - 并发竞争：开始执行（含受控类定时/批准）与人工修改或停止同时竞争同一 `contract_version` 时，预期结果是恰有一个回执生效、其余收到“方案已变更”。
+2. **意图状态机与查询重新查询**：
+   - 覆盖 6 个业务状态转换与 `query_intent` 的 5 种实际/未知情形（已存待评、超时终结、重评中、查无记录、查询不可用）；
+   - 验证同 `intent_id` 同摘要返回原回执、同 `intent_id` 异摘要在入域事务内拒绝；
+   - 验证 `policyChanged` 产生新评估代次时，旧 `unavailable` 不终结新评估且返回有序裁决历史；
+   - 验证工单停止或撤销后重投同一意图时，返回历史工单号及当前不可执行状态，绝不复活旧授权。
+3. **派生授权上限、物化与扩权全流程**：
+   - 验证根授权上限检查（覆盖 §3 所列 5 项上限条件，并按冻结前确认的“原文六检”口径补齐）；
+   - 验证子票 `strength` 由本次 Eval 决定（机器人至多 `inferred`），企业模式停用编排器 Source；
+   - 验证路径（含规范化前缀与空路径继承规则）、动作权限位、预算在目标端正确物化；
+   - 验证超限扩权流程（先缩范围自解 → 支线挂起聚合 → 全图阻塞发 L2 决策卡 → 真人批准签发新 `grant` 并以 `ticket_gen+1` 建新票）。
+4. **跨实例撤销与 5 个核查环节**：
+   - 构造至少两个独立实例（一在线、一离线）：下发 `stop_mission` 后，在线实例主动撤回在途写工具并终止进程、确认退出后置位 `stopped`；离线实例持续显示“停止待确认”且写者数不归零；恢复后先同步撤销代次再补发停工确认；
+   - 对 **准入、启动、恢复、机器重试、交权** 5 个核查环节逐一注入过期撤销代次请求（含已自然结束子工单的人工跟进路径），预期结果是全部拒绝。
+5. **事实流水与连续确认进度**：
+   - 验证同一 Store 事务内分号、写不可覆盖事实行、入 `Effects` 队列原子一致（事务回滚三者皆无）；
+   - 连续投递序号 `7、9、8`：预期结果是接收侧 `watermark` 依次为 `7 → 7 → 9`；
+   - 验证 ACK 丢失重放不重复记账、同 ID 异载荷拒绝、`gap_pull` 补拉（M3+）及源端重建后的缺口显式标注。
+6. **受控机器重试与同工单更换执行者**：
+   - 验证 `failed` 报告或宿主超时证据（`AgentRun(timeout)` / 停止回执）可触发 `retry_assignment` 与 `reassign_assignment`，且一次替换恰只产生 1 个新 `Assignment`、不新建工单；
+   - 验证上一条失败/超时证据尚未保存时拒绝、旧执行进程未确认退出时拒绝、人工停止工单（`ended.by=human`）永久拒绝、迟到旧代报告不得覆写新代结果或 PR 归属、同 `request_id` 丢回执重放返回原新代次 ID。

@@ -1,6 +1,19 @@
-# Superagent · 企业研发工作台
+# AIWS NEXT · 飞书研发工作台
 
 一套 DSH 管理团队、产品线、GitHub 仓库和飞书工作入口。成员从获授权的会话发起任务，AI 执行开发并交付草稿 PR，负责人审查、测试与合并。
+
+## 产品设计与维护
+
+AIWS NEXT 在本仓库的 `main` 独立维护。它以一个 DSH 插件交付，沿用原有工单、执行器和飞书接入能力。产品设计和实施进度分别记录，便于看清已经能用的功能与仍待验证的目标。
+
+| 想了解什么 | 从这里读起 |
+|---|---|
+| 飞书用户怎样提出任务，系统何时自行处理、何时请人批准 | [产品与架构总设计](docs/next/000-ai-workbench.zh-CN.md) |
+| 如何保存任务、恢复中断、控制写入权限 | [任务与历史记录](docs/next/001-task-graph.zh-CN.md) · [工单与授权](docs/next/002-orchestrator-source.zh-CN.md) |
+| 谁分工，怎样换人，怎样避免花超预算 | [任务规划](docs/next/003-planner-loop.zh-CN.md) · [共享额度](docs/next/004-pool-registry.zh-CN.md) |
+| 用户会看到哪些卡片和页面 | [飞书与桌面体验](docs/next/005-experience.zh-CN.md) |
+| 先做哪项修复，每个阶段怎样验收，哪些取舍需要确认 | [SDD 开发行动方案（待确认）](docs/next/SDD-ACTION-PLAN.zh-CN.md) |
+| 当时测到了什么，还有哪些条件没有满足 | [验证方法](docs/next/m0-protocol.zh-CN.md) · [验证结果](docs/next/m0-results.zh-CN.md) |
 
 ## 开始使用
 

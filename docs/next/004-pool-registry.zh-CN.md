@@ -1,74 +1,153 @@
-# 004 · 额度池注册与预留规格（AIWS）v2
+# 004 · 多个执行工具怎样共用一份额度
 
-> 状态：草案 v2 · 2026-11-30 · 上游：[000](000-ai-workbench.zh-CN.md) §6 · R2 修订：防超卖公式、使命级多池原子预留、run 绑定、窗口结算
-> **v7 宿主变更**：Pool Registry 实现为 dsh-superagent 插件内 TS 模块（存储用 DSH Store，权威文件协议不变）；Setup 探测与 watcher 同属插件。
-> 范围：**整份属于 M3**（M2 零依赖，antigravity 砍单采纳）。池模型、绑定、采集、预留协议。
+两个命令行工具可能使用同一订阅，合计只剩一个并发名额。如果两个任务同时启动，系统只能放行其中一个。切换账号也不能把正在运行的任务算到新账号上。
 
-## 1. 数据模型
+本篇用于 M3。任务能否运行与账户剩余多少额度分别记录。只能看到工具可用时，界面应把余额标为未知。 [总体设计](000-ai-workbench.zh-CN.md) · [验证结果](m0-results.zh-CN.md)
 
-权威文件 `.workspace/pools/POOL-<n>.json`；运行预留 `.workspace/pools/reservations.jsonl`（事务式追加）。
+## 1. 数据模型与执行者绑定
+
+### 1.1 持久化与结算权威
+
+旧文件协议保留 `.workspace/pools/POOL-<n>.json` 与 `.workspace/pools/reservations.jsonl`，用于兼容读取、迁移和诊断。插件运行时使用 SQLite/DSH Store 承载事务与索引。每次部署只能指定**一个**结算权威，所有 `reserve`、`bind_run`、`settle` 和 `release` 都必须在其中原子完成，两个位置不得同时裁决。
+
+M1 迁移验证与 M3 双池竞争验收后，才冻结旧文件协议与现行 SQLite/DSH Store 的映射、导入和导出规则。在此之前，文件和现行存储的主次不作自行裁定。
+
+- **额度池配置与状态文件**：`.workspace/pools/POOL-<n>.json`
+- **运行时预留流水文件**（事务式追加）：`.workspace/pools/reservations.jsonl`
+
+### 1.2 额度池记录结构示例
 
 ```json
-{"pool_id": "POOL-1", "provider": "kimi", "auth_ref": "ccswitch:profile-x",
- "windows": [{"kind": "5h", "started_at": "...", "resets_at": "...",
-              "limit": null, "used": 0.42, "unit": "ratio|tokens|requests",
-              "source": "probe|report|estimate", "confidence": 0.9, "sampled_at": "..."}],
- "concurrency_cap": 3}
+{
+  "pool_id": "POOL-1",
+  "provider": "kimi",
+  "auth_ref": "ccswitch:profile-x",
+  "windows": [
+    {
+      "kind": "5h",
+      "started_at": "...",
+      "resets_at": "...",
+      "limit": null,
+      "used": 0.42,
+      "unit": "ratio|tokens|requests",
+      "source": "probe|report|estimate",
+      "confidence": 0.9,
+      "sampled_at": "..."
+    }
+  ],
+  "concurrency_cap": 3
+}
 ```
 
-executor 绑定：`{executor_id, pool_id, identity_fingerprint, bound_at}`——按**执行进程启动时**凭据指纹固定（000 §6.1）；切换只影响后续派单；在途 run 记启动时池。
+字段说明：
 
-## 2. 采集三通道
+| 字段 | 含义与约束 |
+|---|---|
+| `pool_id` | 额度池唯一编号（如 `POOL-1`） |
+| `provider` | 模型服务提供方标识（如 `kimi`） |
+| `auth_ref` | 凭据来源引用（如 `ccswitch:profile-x`），不直接明文存密钥 |
+| `windows[]` | 计费或限额周期窗口列表，记录窗口类型（如 `5h`）、起止与重置时刻（`started_at` / `resets_at`）、上限（`limit`，未知时为 `null`）、已用量（`used`）、单位（`ratio` / `tokens` / `requests`）、数据来源（`probe` / `report` / `estimate`）、置信度（`confidence`）及采样时间（`sampled_at`） |
+| `concurrency_cap` | 该额度池允许同时运行的并发槽位上限 |
 
-| 通道 | 触发 | 置信度 |
-|---|---|---|
-| probe | Setup 探测（启动/设置变更）+ watcher 定时 | 高（可用性与水位分开存：`probe_ok` 只证可用，不折算余额） |
-| report | Assignment 终态 usage（单位随池：tokens/requests/时长；DSH Report 原生只有状态/摘要/时间/可选 checks——缺失即缺失，不虚构） | 中 |
-| estimate | 编排层计数 | 低 |
+### 1.3 执行者与额度池的绑定规则
 
-合并：高置信覆盖低置信；同级取最新；陈旧 >2h 降档。`limit=null` 的池以相对水位 + resets_at 运作，UI 标"估算"。
+系统维护绑定记录：`{executor_id, pool_id, identity_fingerprint, bound_at}`。
 
-## 3. ccswitch watcher
+- **按启动身份固定**：执行者归属哪个池，取决于**执行进程启动那一刻**实际持有的凭据指纹（`identity_fingerprint`），见 [000](000-ai-workbench.zh-CN.md) §6.1。
+- **切换不影响在途任务**：如果用户中途通过配置工具或环境变量切换了账号，正在运行中的任务依然沿用启动时的身份，并继续记账到启动时绑定的旧池；切换只影响之后新派发的任务。
 
-配置变更 → `pool.switched`（executor, old, new）→ planner inbox；探测失败 → setup problem；手动环境变量切换靠下次上报的 identity_fingerprint 漂移发现（记事件 + 重绑，误差入置信度）。
+## 2. 额度信息采集的三条渠道
 
-## 4. 原子预留协议（v2：防超卖）
+不同模型厂商开放的查询能力不一致，因此系统通过三条渠道采集额度池状态，并严格区分“接口可用”和“剩余额度”。
 
-```
+| 采集渠道 | 触发时机 | 置信度 | 数据口径与诚实边界 |
+|---|---|---|---|
+| **主动探测（`probe`）** | 初始化环境探测（系统启动或设置变更时）+ `watcher` 定时探测 | **高** | **可用性与余量分开记录**：`probe_ok` 只证明当前接口可以正常调用，**绝不能**据此推算剩余额度 |
+| **执行结果上报（`report`）** | 单次执行指派（`Assignment`）结束时回传用量 | **中** | 单位随池而定（`tokens` / `requests` / 时长）。注意：DSH 原生 `Report` 只含状态、摘要、时间与可选检查项，**没有返回用量时必须如实记录为缺失，严禁虚构数字** |
+| **编排层估算（`estimate`）** | 编排层根据本地调用记录推算 | **低** | 仅作降级参考，不能替代精确硬预算 |
+
+**多渠道合并与陈旧衰减规则**：
+
+1. **高置信覆盖低置信**：同一池同一窗口下，高置信度来源覆盖低置信度来源。
+2. **同级取最新**：相同置信度下，以采样时间（`sampled_at`）更新的记录为准。
+3. **超过 2 小时降档**：如果一条采样记录距今超过 **2 小时（`> 2h`）** 未更新，自动降低其置信度档位。
+4. **总额度未知的池（`limit = null`）**：依靠相对已用比例（`used`）配合窗口重置时间（`resets_at`）进行调度，在界面上必须明确标注为“估算”。
+
+## 3. 凭据切换监听（`ccswitch watcher`）
+
+用户可能随时切换底层模型账号，系统分两种情形感知变化：
+
+- **通过 `ccswitch` 正常切换**：`watcher` 监听到配置变化后，立即发出 `pool.switched(executor, old, new)` 事件并送入规划会话收件箱（`planner inbox`），后续派发任务立刻按新池计算。如果此时探测新配置失败，则登记一条环境初始化问题（`setup problem`）提示操作人处理。
+- **用户手动修改环境变量切换**：由于 `watcher` 无法直接捕获临时环境变量变更，系统会在下一次任务上报时对比 `identity_fingerprint`；一旦发现指纹漂移，立刻记录切换事件并重新绑定执行者到新池，同时把未观测期间的统计偏差折算为置信度下降。
+
+## 4. 预留与结算，避免超卖
+
+多个节点同时派发时，分别读取余量再启动会造成并发超卖，或让同一使命的最后一次尝试在两个池里都扣减成功。所有派发前的资源占用必须走同一笔原子预留。
+
+### 4.1 四个核心操作与加锁顺序
+
+```text
 reserve(request_id, mission_id, node_id, pool_id, slots, est_cost, ttl)
-  单权威操作（pool 锁 + mission 预算锁，固定顺序）：
-  1) 幂等：request_id 已存在 → 返回原 reservation
-  2) cap 校验：occupied_slots + slots ≤ concurrency_cap      ← 不是 active < cap（R2 codex #7）
-  3) 使命级：本使命所有池的活跃预留 + est_cost ≤ 使命软预算
-  4) 记录 {reservation_id, request_id, mission, node, pool, slots, est_cost, state: reserved}
-bind_run(reservation_id, run_ref)   # 启动前写入；此后 TTL 不再回收
-settle(reservation_id, run_id, actual, window_ref)  # 差额释放；记账归窗口
-release(reservation_id, reason)     # 取消/被过滤/启动失败
+  单一权威原子操作（固定加锁顺序：先使命预算锁，后额度池锁，防止死锁）：
+  1) 幂等检查：若 request_id 已存在，直接返回原预留记录（reservation）
+  2) 并发上限检查：occupied_slots + slots ≤ concurrency_cap（不能用粗糙的 active < cap）
+  3) 使命级预算检查：
+     - 软预算：本使命在所有额度池上的活跃预留 + est_cost ≤ 使命软预算
+     - 硬维度：按「已耗 + 在途承诺 + 本次申请」在同一笔记录中原子扣减，并同步校验池槽位
+  4) 写入预留记录：{reservation_id, request_id, mission, node, pool, slots, est_cost, state: "reserved"}
+
+bind_run(reservation_id, run_ref)
+  执行进程真正启动前写入稳定可查的 run_ref；绑定成功后，该预留不再被 TTL 自动回收
+
+settle(reservation_id, run_id, actual, window_ref)
+  执行结束后按实际消耗结算，释放多预留的差额，并将实际用量记入启动时对应的计费窗口（window_ref）
+
+release(reservation_id, reason)
+  仅对 reserved、bound、launched 状态生效；任务被取消、被策略过滤或进程启动失败时主动释放预留名额与预算。settled、released、expired 的重复请求返回原回执或明确终态错误，绝不改写计账。
 ```
 
-- **预留状态机**（R3 codex 回归6）：`reserved → bound(run_ref 稳定可查) → launched → settled`；每步合法前态固定——bind 前断电 = TTL 回收 reserved；**bind 成功未启动 = 保留**，走"停止确认 → release"，不因 TTL 释放；启动成功但回执丢失 = bind 记录可查可续。
-- **使命级原子记账**：授权派发/换代时按 `已耗 + 在途承诺 + 本次申请` 扣各硬维度并校验池槽（固定先使命锁后池锁）；同一笔记录同时扣，防"最后一次 attempt 双花"。
-- **使命级多池原子**：同一使命的"最后的 attempt/预算"不能在两个池各预留一次（单操作校验，R2 codex #7 双花例）。
-- **启动前身份复核**：绑定后若凭据身份已切换 → 先成功换订到新池再启动，或失败回退，不带着旧预留起跑。
-- **TTL 只回收 `reserved`（未启动）**；`bound` 的预留即使进程卡死也走"停止确认 → release"，不因 TTL 释放仍工作的槽位。
-- **跨窗口结算**：`settle` 按 run 的 `window_ref` 记入原窗口；迟到结算冲减原窗口，不回滚新窗口。
-- 去重：reservation_id / run_id 双键；重投返回原回执。
+### 4.2 预留状态与重启恢复
 
-## 5. 阈值与调度
+每笔预留严格按照以下四态流转，每一步都校验合法前置状态：
 
-| 状态 | 判定 | 行为 |
+`reserved`（已预留，未启动）→ `bound`（已绑定稳定可查的 `run_ref`）→ `launched`（已确认启动运行）→ `settled`（已结算终态）；在未进入 `settled` 前可按规则经 `release` 释放。
+
+| 异常现场 | 恢复与保护行为 |
+|---|---|
+| **`bind_run` 之前断电或崩溃** | 预留仍处于 `reserved` 态，到期后由 **TTL 自动回收**，不会永久占用名额 |
+| **`bind_run` 成功但尚未启动** | 预留**保持保留，不因 TTL 自动释放**；必须先走“确认旧进程未运行或已停止 → 调用 `release`”的显式流程，避免误释放仍在工作的并发槽位 |
+| **进程已启动成功，但启动回执丢失** | 依赖已持久化的 `bound` 记录与 `run_ref` 重新查询并接续跟踪，不重复启动新进程 |
+| **进程卡死** | 已经进入 `bound` / `launched` 的预留绝不靠 TTL 强行释放，必须先经宿主确认停止进程后再调用 `release` |
+
+### 4.3 三项一致性保护
+
+1. **使命级跨池原子记账**：同一使命的“最后一次尝试机会”或“最后一份预算”绝不允许在两个不同额度池上同时预留成功——因为每次 `reserve` 都先获取使命预算锁，并在同一笔原子操作中统一校验该使命跨所有池的 `已耗 + 在途承诺 + 本次申请`。
+2. **启动前凭据身份复核**：完成 `bind_run` 后、真正拉起进程前的瞬间，系统会再核对一次凭据指纹。如果发现凭据身份已经切换，必须原子地取得新池预留后再释放旧池预留并启动。新池预留失败则保留旧记录并取消本次启动，**绝不带着旧池的预留去消耗新池的账号**。
+3. **跨计费窗口结算与幂等去重**：
+   - `settle` 始终把用量记回该次运行记录的原始 `window_ref`。如果任务跨过了 5 小时等周期重置点才结束，迟到的结算只冲减原窗口，绝不误扣新窗口额度。
+   - 结算与释放采用 `reservation_id` 和 `run_id` **双键去重**，重复提交同一请求直接返回原回执。
+
+## 5. 额度不足时怎样调度
+
+系统根据各额度池的剩余空间（`headroom`）划分四个档位，并联动规划会话调整调度策略：
+
+| 档位状态 | 判定阈值 | 系统调度行为 |
 |---|---|---|
-| 充裕 | headroom > soft(30%) | 正常 |
-| 紧张 | hard(10%) < headroom ≤ soft | 降权重、关探索、并发减半 |
-| 枯竭 | ≤ hard 或 limit 未知且 used > 85% | 停该池派单 + `quota_snapshot` + planner 改道/排队/降级 |
-| 不可知 | 全通道失败 | L2 上报，不假装知道 |
+| **充裕** | `headroom > 30%`（高于软阈值 `soft = 30%`） | 正常派发任务 |
+| **紧张** | `10% < headroom ≤ 30%`（介于硬阈值 `hard = 10%` 与软阈值 `soft = 30%` 之间） | 降低该池调度权重、关闭 10% 探索机制、并发上限减半 |
+| **枯竭** | `headroom ≤ 10%`，**或** `limit` 未知且 `used > 85%` | 立即停止向该池派发新任务 + 写入 `quota_snapshot` 事件 + 通知规划会话改道至其他池、排队等待重置或降级处理 |
+| **不可知** | `probe`、`report`、`estimate` 三条渠道全部失败 | 发送 L2 异常通知向操作人如实汇报，**绝不假装有余额继续盲派** |
 
-硬预算只用可计量维度（attempt/墙钟/可归因 tokens，与 003 §7 一致）。
+**硬预算口径统一**：硬预算拦截只依据可精确计量的维度（尝试次数 `attempts`、实际经过时长 `wall_clock`、可归因的真实 tokens），与 [003](003-planner-loop.zh-CN.md) §7 保持完全一致。
 
-## 6. 测试清单
+## 6. 验收条件
 
-1. 超卖：occupied+slots 边界（2+2>3 拒、2+1=3 过）；并发 reserve 序列化。
-2. 使命级双花：最后 attempt 同时向两池预留 → 一成一败。
-3. 身份切换：bind 后凭据换 → 换订或拒启动；在途 run 记旧池。
-4. TTL：未启动回收；已启动不回收，须停止确认。
-5. 结算：跨窗口迟到冲减原窗口；幂等重投。
+进入 M3 冻结额度池模块契约前，必须通过以下五组验证用例：
+
+| # | 验收场景 | 预期结果 |
+|---|---|---|
+| 1 | **并发防超卖边界** | 验证 `occupied_slots + slots ≤ concurrency_cap` 边界（例如上限为 3、已占用 2 时：再申请 2 被拒绝，再申请 1 获通过）；多线程/异步并发调用 `reserve` 时严格串行化，绝不超卖。 |
+| 2 | **使命级跨池防重复扣减** | 使命仅剩最后 1 次尝试额度时，同时向两个不同的额度池发起 `reserve` → 恰好一个成功、一个被拒，不会出现同一份额度被两池同时扣减。 |
+| 3 | **启动前凭据切换** | `bind_run` 完成后、进程启动前发生凭据切换 → 系统必须成功换订到新池后再启动，否则拒绝启动并回退；已经在跑的旧任务仍准确记账到启动时绑定的旧池。 |
+| 4 | **TTL 回收边界** | 处于 `reserved`（尚未绑定/启动）的预留超时后被 TTL 自动回收；已进入 `bound` 或 `launched` 的预留绝不因 TTL 被回收，必须收到进程停止确认后经 `release` 释放。 |
+| 5 | **跨窗口结算与幂等重投** | 跨计费周期重置后才到达的迟到 `settle` 请求，只冲减原 `window_ref` 而不影响新窗口余量；携带相同 `reservation_id` / `run_id` 重复提交结算时返回原回执，不重复记账。 |
