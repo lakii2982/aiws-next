@@ -1,6 +1,6 @@
 # 旧版研发插件安装说明 / Legacy setup
 
-> This guide configures the earlier repository-based prototype. For the daily-work product, start with the [current design](docs/next/000-ai-workbench.zh-CN.md).
+> This guide configures the earlier repository-based prototype. For the daily-work product, start with the [current design](docs/sdd/README.md).
 
 Instructions for an agent that sets up aiws-next with its operator. If you are a person, ask your coding agent to read this file and follow it.
 
