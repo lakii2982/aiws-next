@@ -62,8 +62,16 @@ export async function callStdioTool(command: string, args: string[], name: strin
   })
 }
 
-const candidate = z.object({agent:z.string(),label:z.string(),available:z.boolean(),protocol:z.string()})
+const credentialState = z.enum(['env-key', 'saved-login', 'likely', 'unknown'])
+const candidate = z.object({
+  agent:z.string(), label:z.string(), available:z.boolean(), protocol:z.string(),
+  version:z.string().nullish(), auth:z.object({state:z.string()}).optional(),
+})
 const started = z.object({task_id:z.string().min(1),protocol:z.string().nullish()})
+const recentRun = z.object({
+  task_id:z.string().min(1), agent:z.string(), title:z.string().nullable(),
+  mode:z.string(), cwd:z.string(), created_at:z.string(),
+})
 const report = z.object({task_id:z.string(),agent:z.string(),status:z.enum(['starting','running','succeeded','failed','timeout','canceled','interrupted']),protocol:z.string().nullable(),result:z.string(),error:z.string().nullable().optional()})
 /** Adapts the installed Agent Bridge MCP to the local execution graph. */
 export class LocalAgentBridge {
@@ -71,9 +79,12 @@ export class LocalAgentBridge {
   private call(name: string, args: object) {
     return callStdioTool(process.execPath, [this.server || installedBridge()], name, args)
   }
-  async list() {
-    const data = z.object({ agents:z.array(candidate) }).parse(await this.call('list_agents',{}))
-    return data.agents.map(a => ({id:a.agent,name:a.label,protocol:a.protocol,available:a.available}))
+  async list(probe = false) {
+    const data = z.object({ agents:z.array(candidate) }).parse(await this.call('list_agents',probe ? {probe:true} : {}))
+    return data.agents.map(a => ({
+      id:a.agent, name:a.label, protocol:a.protocol, available:a.available,
+      ...(probe && a.available ? { version:a.version ?? null, credential:credentialState.safeParse(a.auth?.state).data ?? 'unknown' as const } : {}),
+    }))
   }
   async start(agentId: string,prompt: string,cwd: string,title: string) {
     if (!isAbsolute(cwd)) throw new Error('运行目录需要绝对路径')
@@ -84,6 +95,13 @@ export class LocalAgentBridge {
     const data = report.parse(await this.call('task_result',{task_id:id, wait_ms:0}))
     const status: 'running'|'succeeded'|'failed' = data.status==='succeeded'?'succeeded':['running','starting'].includes(data.status)?'running':'failed'
     return {id:data.task_id,agent:data.agent,status,protocol:data.protocol || 'unknown',result:status==='running'?'':data.result,error:data.error ?? undefined}
+  }
+  /** The Bridge list is capped at twenty recent tasks and includes their original launch coordinates. */
+  async recentRuns() {
+    const data = z.object({tasks:z.array(recentRun).max(20)}).parse(await this.call('task_status',{}))
+    return data.tasks.map(run => ({
+      id:run.task_id, agent:run.agent, title:run.title, mode:run.mode, cwd:run.cwd, createdAt:run.created_at,
+    }))
   }
   async cancel(id: string) { await this.call('cancel_task',{task_id:id}) }
 }

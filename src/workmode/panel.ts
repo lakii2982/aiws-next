@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 
 export interface PanelNode {
-  id:string; title:string; agent:string; plannedAgent?:string; actualAgent?:string; updatedAt?:string; source:string; status:string; label?:string; protocol?:string; runId?:string; evidence?:string; output?:string; kind?:string
+  history?: string[]; artifacts?: {ref:string;name:string;sha256:string}[]
+  id:string; title:string; description?:string; agent:string; plannedAgent?:string; actualAgent?:string; updatedAt?:string; source:string; status:string; label?:string; protocol?:string; runId?:string; evidence?:string; output?:string; kind?:string
 }
 export interface PanelSnapshot {
   title:string; version:number; status:string; nodes:PanelNode[]; edges:{from:string;to:string;kind?:string;label?:string}[]

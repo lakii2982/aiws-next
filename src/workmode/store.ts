@@ -6,6 +6,9 @@ export interface WorkGraphLedger<T> {
   schema: 1
   graphs: Record<string, T>
   agents: Record<string, WorkAgent>
+  /** Conversation intake stays local to the controller and survives a desktop restart. */
+  intake?: Record<string, unknown>
+  sessions?: Record<string, {jid: string; projectId: string; messageId?: string}>
 }
 
 export interface WorkAgent {
@@ -18,8 +21,14 @@ export interface WorkAgent {
 }
 
 /** A small, atomically replaced local ledger for restart recovery. */
-export class WorkGraphStore<T> {
-  constructor(private readonly file: string) {
+export interface GraphStorage<T> {
+  snapshot(): Readonly<WorkGraphLedger<T>>
+  update<R>(operation: (value: WorkGraphLedger<T>) => R): R
+}
+
+/** Atomically stores desktop preferences and reads the pre-Core ledger during migration. */
+export class WorkGraphStore<T> implements GraphStorage<T> {
+  constructor(private readonly file: string, private readonly initial?: () => WorkGraphLedger<T>) {
     this.read()
   }
 
@@ -68,7 +77,7 @@ export class WorkGraphStore<T> {
       if (parsed.schema !== 1 || !parsed.graphs || !parsed.agents) throw new Error('invalid work graph ledger')
       return parsed
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { schema: 1, graphs: {}, agents: {} }
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return this.initial?.() ?? { schema: 1, graphs: {}, agents: {} }
       throw error
     }
   }

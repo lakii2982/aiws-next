@@ -7,6 +7,7 @@ import { expect, it } from 'vitest'
 import * as plugin from '../src/index.ts'
 
 type Register = Context['webServer']['register']
+type HandlerRoute = Extract<Parameters<Register>[0], { handler: unknown }>
 
 it.each([
   { label: 'default', configuration: {}, enterprisePilot: false, maxRunningRepositories: 3, operatorAuth: false },
@@ -16,9 +17,9 @@ it.each([
   const stateDir = mkdtempSync(join(tmpdir(), 'manager-bootstrap-'))
   const context = new Context()
   const port = 3082
-  let route: Parameters<Register>[0] | undefined
+  let route: HandlerRoute | undefined
   const register: Register = value => {
-    route = value
+    if ('handler' in value) route = value
     return () => { route = undefined }
   }
   for (const service of plugin.inject) context.reflect.provide(service, {})
@@ -71,11 +72,11 @@ it('takes a local DSH settings change across a restart without migrating standal
   const stateDir = mkdtempSync(join(tmpdir(), 'desktop-mode-'))
   const context = new Context()
   const port = 3082
-  let route: Parameters<Register>[0] | undefined
+  let route: HandlerRoute | undefined
   let sourceMounted = false
   for (const service of plugin.inject) context.reflect.provide(service, {})
   context.set('webServer', { host: '127.0.0.1', port, register: value => {
-    route = value
+    if ('handler' in value) route = value
     return () => { route = undefined }
   } } as Context['webServer'])
   context.set('agents', { get: () => undefined } as unknown as Context['agents'])
@@ -102,8 +103,9 @@ it('takes a local DSH settings change across a restart without migrating standal
 
     function changeMode(value: boolean) {
       // Reproduce the loader's volatile update order: update raw config, publish the reference, then emit to the owner.
-      fiber._config = { stateDir, desktopMultiRepository: value }
-      fiber.config.desktopMultiRepository = { get: () => value }
+      fiber.rawConfig = { stateDir, desktopMultiRepository: value }
+      const config = fiber.effectiveConfig as ReturnType<typeof plugin.Config>
+      Object.defineProperty(config, 'desktopMultiRepository', { value: { get: () => value }, configurable: true })
       fiber.ctx.emit('loader/volatile-update', [['desktopMultiRepository']])
     }
 

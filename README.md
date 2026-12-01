@@ -9,8 +9,8 @@
 ## 打开本地工作主控
 
 1. 准备已初始化的标准 AI Workspace、可用的 DSH 模型，以及本机 Agent Bridge。在 DSH profile 的 `aiws-next-local-work` 条目中设置 `workspaceRoot` 为工作区绝对路径，设置 `launcher` 为标准 AI Workspace 的 `aiws` 启动器绝对路径。未设置时，插件继续读取 `AIWS_WORKSPACE` 与 `AIWS_MCP_LAUNCHER` 环境变量，并会在工作区同级寻找 `aiws_core/aiws`。Bridge 默认从已安装的本地插件中发现，也可用 `AIWS_AGENT_BRIDGE_SERVER` 指向其 `server/bridge.mjs`。
-2. 在 DSH Web 新建会话，第一条消息前选 **AI Workspace 工作主控**。说明项目、可用材料和要交付的文件，已有任务可以直接报任务号。
-3. 从主会话打开这项任务的实时流程图。在图上的「本地代理设置」添加本机已经发现的执行者，回到任务可查看每步由谁负责、运行是否结束、退回原因和文件版本。
+2. 在 DSH Desktop 或 DSH Web 新建会话，第一条消息前选 **AI Workspace 工作主控**。说明项目、可用材料和要交付的文件，已有任务可以直接报任务号。
+3. 在工作主控会话顶部点「任务流程图」。选定任务后可查看步骤、依赖、实际代理、退回原因和文件版本。在「设置 → 本地代理」检查连接、添加或移除可派工的执行者。
 4. 收到文件后可在本机查看。工作主控把所交付文件的路径和 SHA-256 写回同一 AI Workspace 任务；正式发布和对外发送另按用户授权办理。
 
 | 要了解什么 | 阅读入口 |
@@ -22,13 +22,15 @@
 | 怎样配置本地代理，怎样看任务图中的分工与调整 | [任务编排与代理设置 · 交互原型](design/workspace-orchestration/index.html) · [界面规格](docs/next/005-experience.zh-CN.md) |
 | 用户会看到哪些进度、文件和待确认事项 | [主会话交互与本地交付](docs/next/005-experience.zh-CN.md) |
 | 现有代码能用什么，要改什么，第一批怎样验收 | [SDD 开发行动方案](docs/next/SDD-ACTION-PLAN.zh-CN.md) |
+| 当前宿主机制、产品边界与设计决策 | [DSH 重构架构](docs/next/006-dsh-runtime-architecture.zh-CN.md) |
+| 怎样升级本机 Core 与插件并迁移旧任务图 | [本机发布与旧任务图迁移](docs/next/007-local-release.zh-CN.md) |
 
 ## 本地试装包
 
-仓库根目录运行 `pnpm build` 和 `pnpm pack`，会得到 `aiws-next-0.2.0-local.3.tgz`。安装到用于试用的 DSH Web 配置时，用 `dsh plugin --profile <配置名> add <包的绝对路径>`。该配置的 `dsh.profile.bundles` 需包含 `aiws-next`。重新启动该配置后即可在新会话中选择工作主控。
+仓库根目录运行 `pnpm build` 和 `pnpm pack`，生成当前版本的试装包。新试用的 DSH Web 配置可用 `dsh plugin --profile <配置名> add <包的绝对路径>` 安装，配置的 `dsh.profile.bundles` 需包含 `aiws-next`。已有任务的本机配置使用上面的发布与迁移流程。
 
 ## 给维护者
 
-本产品在本仓库独立维护。`docs/next/000` 至 `005` 和当前行动方案是有效的产品规格。源代码里的 GitHub 监听、仓库管理、分支检查和 PR 交付属于早期试装实现，退出业务产品的入口、权限模型和验收条件。`docs/` 下关于研发、部署和面板的旧文档以及 `design/panel-redesign/` 中的旧原型供维护旧实现时查阅。历史回归命令为 `pnpm check`。
+本产品在本仓库独立维护。`docs/next/000` 至 `007` 和当前行动方案是有效的产品规格。源代码里的 GitHub 监听、仓库管理、分支检查和 PR 交付属于早期试装实现，退出业务产品的入口、权限模型和验收条件。`docs/` 下关于研发、部署和面板的旧文档以及 `design/panel-redesign/` 中的旧原型供维护旧实现时查阅。历史回归命令为 `pnpm check`。
 
 前一版完整设计保存在提交 `b58cca6`。交接现场、实验与评审保留其当时的结论。[历史交接](HANDOFF.zh-CN.md) · [旧实验结果](docs/next/m0-results.zh-CN.md) · [上游来源](docs/upstream-reference.md) · [MIT 许可证](LICENSE)

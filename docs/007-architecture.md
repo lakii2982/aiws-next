@@ -291,7 +291,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | Path | Responsibility |
 | --- | --- |
 | `src/workmode/plugin.ts`, `host.ts`, `tool.ts` | Opt-in DSH session permissions, work-controller tools and native child lifecycle |
-| `src/workmode/aiws.ts`, `bridge.ts`, `worker-tools.ts` | Standard Workspace receipts, real local Agent Bridge runs and attempt-scoped native file access |
+| `src/workmode/aiws.ts`, `bridge.ts`, `worker-tools.ts`, `session-inventory.ts`, `session-archive.ts`, `core-graphs.ts`, `flow-remote.ts`, `migration-cli.ts` | Standard Workspace receipts, real local Agent Bridge runs and attempt-scoped native file access |
 | `src/workmode/service.ts`, `store.ts`, `coordinator.ts`, `panel.ts` | Durable graph transitions, dispatch and collection of file versions, review and loopback task graph |
 | `src/index.ts` | Reads machine settings, starts the Runtime or Manager, and restarts when an account or desktop workspace mode changes |
 | `src/feishu-permission.ts` | Maps verified bot identities and missing application scopes to regional Feishu permission pages. |
@@ -398,6 +398,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
 | `src/client/prompts.tsx` | The Prompts settings: the page owns the view it read and its editor the draft, and the Edit, Full prompt and History views render from them, chosen by a labelled select; a built-in part's editor shows a changed default and keeps or drops the override |
 | `src/client/prompt-config.ts` | The prompt configuration by section, by the team sections, skill names, built-in parts (`part/<key>`, with `withOverride`) and part headings the prompt views give, and the line diff of the full prompt, as pure functions |
+| `src/client/local-agent-settings.tsx`, `work-flow-graph.tsx`, `work-flow-view.tsx`, `workmode-rpc.ts`, `work-flow.css` | Session-scoped task graph and workspace agent settings |
 | `src/client/deployment.tsx` | The Deployment settings, also shown in DeepSeek Harness's Plugin Manager |
 | `src/client/draft.tsx` | Settings drafts: `draftReducer`, their states and their merge with a newer saved revision, `saveBarText`, the save bar's line, and the save bar |
 | `src/client/controls.tsx` | Local copies of DeepSeek Harness's controls, which follow its markup, keyboard behaviour and design tokens, since the bundle does not import `@deepseek-ai/dsh-client-ui-primitives`; they read no context |
@@ -456,7 +457,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
-| `tests/workmode/service.spec.ts`, `coordinator.spec.ts`, `workspace.spec.ts`, `panel.spec.ts`, `worker-tools.spec.ts`, `plugin.spec.ts` | Local graph rules, versioned readback, per-task web access and scoped child tools |
+| `tests/workmode/service.spec.ts`, `coordinator.spec.ts`, `workspace.spec.ts`, `panel.spec.ts`, `worker-tools.spec.ts`, `plugin.spec.ts`, `inventory.spec.ts`, `core-graphs.spec.ts`, `flow-remote.spec.ts`, `session-archive.spec.ts` | Local graph rules, versioned readback, per-task web access and scoped child tools |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |

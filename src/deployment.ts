@@ -19,6 +19,7 @@ const ManagedConfig: s<ManagedRepositoryConfig | null> = s.union([s.object({
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
 /** Plugin configuration of the aiws-next entry. Volatile fields apply without a restart because aiws-next reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
+  dailyView: s.boolean().description('Expose the daily workspace conversation view without starting repository services.'),
   mode: s.union(['standalone', 'manager']).default('standalone'),
   desktopMultiRepository: s.boolean().default(false)
     .description('Switch this local standalone installation to the shared enterprise workspace. Its existing data is kept.').volatile(),
@@ -28,7 +29,7 @@ export const Config = s.object({
   requireProtectedBranches: s.boolean().default(false).description('Require enforced GitHub rules on the default branch before a managed repository starts.'),
   operatorTokenFile: absolute('Optional owner-only credential file for manager API access.'),
   managed: ManagedConfig.description('Internal repository bridge; configured by the manager.'),
-  stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
+  stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.'),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
@@ -61,6 +62,7 @@ export function machineOf(config: DeploymentConfig): Machine {
   const unknown = Object.keys(config).filter(key => !(key in (Config.dict ?? {})))
   if (unknown.length) throw new Error(`aiws-next configuration has keys it does not use: ${unknown.map(key => MOVED[key] ? `${key} (now ${MOVED[key]})` : key).join(', ')}; docs/006-deployment.md lists the keys`)
   const { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs, managed } = config
+  if (!stateDir) throw new Error('stateDir is required for repository services')
   const machine = { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
   if (!managed) return machine
   const registeredOrigin = managerUrl(managed.url)

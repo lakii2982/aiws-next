@@ -32,12 +32,11 @@ interface Row { id?: string; name: string; disabled?: unknown; config?: Record<s
 async function patched(): Promise<Row[]> {
   const cordis = createRequire(createRequire(import.meta.url).resolve('@deepseek-ai/cordis/package.json'))
   const include = cordis.resolve('@deepseek-ai/cordis-plugin-include')
-  const { entryListSchema, applyEntryPatches } = await import(include) as {
-    entryListSchema: unknown; applyEntryPatches(data: Row[], patches: unknown[], warn: (message: string) => void): Row[] }
-  const yaml = await import(createRequire(include).resolve('js-yaml')) as { load(text: string, options: { schema: unknown }): unknown }
-  const patches = yaml.load(readFileSync(join(import.meta.dirname, '..', 'cordis.patch.yml'), 'utf8'), { schema: entryListSchema }) as unknown[]
+  const { parseEntryYaml, applyEntryPatches } = await import(include) as {
+    parseEntryYaml(text: string): unknown[]; applyEntryPatches(data: Row[], patches: unknown[], warn: (message: string) => void): {data: Row[]} }
+  const patches = parseEntryYaml(readFileSync(join(import.meta.dirname, '..', 'cordis.patch.yml'), 'utf8'))
   const warnings: string[] = []
-  const rows = applyEntryPatches([], patches, message => { warnings.push(message) })
+  const { data: rows } = applyEntryPatches([], patches, message => { warnings.push(message) })
   expect(warnings).toEqual([])
   return rows
 }
@@ -51,7 +50,7 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
   const rows = await patched()
   expect(rows.map(row => row.id)).toEqual(['aiws-next-local-work', 'aiws-next', 'aiws-next-github', 'aiws-next-feishu', 'aiws-next-worker-preset',
-    'aiws-next-router-preset', 'aiws-next-work-controller-preset'])
+    'aiws-next-router-preset', 'aiws-next-work-controller-preset', 'aiws-next-work-step-preset'])
   const preset = presetOf(rows, WORKER_PRESET)
   expect(preset.id).toBe(WORKER_PRESET)
   const plugins = flat(preset.plugins)
@@ -78,7 +77,9 @@ it('defines the user-selectable work controller without shell, filesystem, deleg
   const controller = presetOf(rows, WORK_CONTROLLER_PRESET)
   expect(controller.order).toBe(92)
   const names = flat(controller.plugins).map(row => row.name)
-  for (const name of ['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic']) expect(names).toContain(name)
+  for (const name of ['@deepseek-ai/dsh-persona', 'aiws-next/local-work', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic']) expect(names).toContain(name)
+  expect(flat(controller.plugins).find(row => row.id === 'aiws-next-controller-tools')?.config).toEqual({role:'controller'})
+  expect(rows.find(row => row.id === 'aiws-next')).toMatchObject({name:'aiws-next',config:{dailyView:true}})
   for (const name of ['@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-pwsh', '@deepseek-ai/dsh-tool-fs', '@deepseek-ai/dsh-tool-fs-search',
     '@deepseek-ai/dsh-tool-subagent', '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-tool-skill', '@deepseek-ai/dsh-tool-web']) expect(names).not.toContain(name)
 })

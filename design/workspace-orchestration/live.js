@@ -11,7 +11,7 @@
   function details(n) {
     const area=$('detail');area.replaceChildren();if(!n)return;
     const facts=el('dl','');
-    for(const [key,value] of [['计划代理',n.plannedAgent||n.agent],['实际代理',n.actualAgent],['执行来源',n.source],['当前状态',n.label||n.status],['运行编号',n.runId],['实际协议',n.protocol],['最近更新',n.updatedAt ? new Date(n.updatedAt).toLocaleTimeString() : undefined],['依据',n.evidence],['产物',n.output]]) {
+    for(const [key,value] of [['步骤说明',n.description],['计划代理',n.plannedAgent||n.agent],['实际代理',n.actualAgent],['执行来源',n.source],['当前状态',n.label||n.status],['运行编号',n.runId],['实际协议',n.protocol],['最近更新',n.updatedAt ? new Date(n.updatedAt).toLocaleTimeString() : undefined],['依据',n.evidence],['产物',n.output]]) {
       if(value) facts.append(el('dt',key),el('dd',value));
     }
     area.append(el('h2',n.title),facts);
@@ -31,7 +31,7 @@
   };
   function draw() {
     $('title').textContent=task.title;document.title=task.title+' · AI Workspace';
-    $('identity').textContent=task.jid+' · 计划 v'+task.version;
+    $('identity').textContent=task.version ? task.jid+' · 计划 v'+task.version : task.jid;
     $('settings').hidden=!task.settings;
     const n=task.nodes.find(n=>n.id===selected)||task.nodes.find(n=>n.status==='running')||task.nodes[0];
     if(n){window.renderTaskFlow({taskId:task.jid,nodes:task.nodes.map(node=>({...node,liveState:node.label})),edges:task.edges,selectedId:n.id,onSelect:node=>{selected=node.id;details(node)}})}

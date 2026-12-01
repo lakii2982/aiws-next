@@ -1223,9 +1223,10 @@ function FeishuPage() {
 }
 
 /** Fetches the deployment mode once; manager mode replaces the standalone panel with the manager's control plane. */
-export function ModePanel({ t, children, modeAction }: { t: T; children: ReactNode; modeAction?: ManagerModeAction }) {
+export function ModePanel({ t, children, daily, modeAction }: { t: T; children: ReactNode; daily?: ReactNode; modeAction?: ManagerModeAction }) {
   const { mode, error } = usePanelMode()
   if (error) return <p role="alert">{error}</p>
   if (!mode) return <p role="status">{t('loading')}</p>
+  if (mode === 'daily') return <>{daily}</>
   return mode === 'manager' ? <ManagerPanel t={t} modeAction={modeAction} /> : <>{children}</>
 }

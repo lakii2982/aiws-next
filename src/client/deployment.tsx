@@ -2,7 +2,7 @@
  * Deployment settings view shared between the panel Settings tab and the DSH Plugin Manager config page.
  * Edits host-level plugin configuration limits through DSH `ConfigForm` when writable.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { ConfigPageForm } from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import { confirmPanelMode, usePanelMode, type PanelMode } from './mode.ts'
@@ -20,6 +20,8 @@ import STYLES from './client.css?raw'
 
 export type DeploymentForm = ConfigPageForm | undefined
 type Op = Parameters<ConfigPageForm['mutate']>[0][number]
+const memoryForm = (snapshot: ConfigPageForm['state'] | undefined): boolean =>
+  snapshot !== undefined && 'mode' in snapshot && snapshot.mode === 'memory'
 
 const MACHINE_LIMITS = ['promptMaxChars', 'admissionContextMaxPages', 'admissionContextTimeoutMs'] as const
 type Limits = Record<typeof MACHINE_LIMITS[number], string>
@@ -35,7 +37,7 @@ export function usePageForm(form: ConfigForm<Record<string, unknown>> | undefine
 }
 
 /** Changes the local desktop deployment through DSH's own persistent configuration form. */
-export function DesktopModeSwitch({ t, form, mode, running = 0 }: { t: T; form: DeploymentForm; mode: PanelMode; running?: number }) {
+export function DesktopModeSwitch({ t, form, mode, running = 0 }: { t: T; form: DeploymentForm; mode: Exclude<PanelMode, 'daily'>; running?: number }) {
   const live = usePanelMode()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -43,7 +45,7 @@ export function DesktopModeSwitch({ t, form, mode, running = 0 }: { t: T; form: 
   useEffect(() => () => request.current?.abort(), [])
   const snapshot = form?.state
   // Some installed Desktop hosts report writability without a persistence-mode field.
-  if (!snapshot || snapshot.mode === 'memory' || live.mode !== mode || typeof live.desktopMultiRepository !== 'boolean') return null
+  if (!snapshot || memoryForm(snapshot) || live.mode !== mode || typeof live.desktopMultiRepository !== 'boolean') return null
   const tr = (zh: string, en: string) => t('yes') === 'Yes' ? en : zh
   const activating = mode === 'standalone'
   const blocked = running > 0
@@ -103,7 +105,7 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
     } })
   const accounts = setup.accounts
   // Remote browsers (`memory` mode) are read-only; `unavailable` indicates `aiws-next` is still starting.
-  const readOnlyHint = !form ? t('deploymentNoForms') : snapshot?.mode === 'memory' ? t('deploymentReadOnly')
+  const readOnlyHint = !form ? t('deploymentNoForms') : memoryForm(snapshot) ? t('deploymentReadOnly')
     : snapshot?.status === 'loading' ? t('loading') : snapshot?.status === 'unavailable' ? t('deploymentUnavailable')
     : !editable ? t('deploymentReadOnly') : undefined
   const limit = (key: typeof MACHINE_LIMITS[number], label: string) => <Field label={label}
@@ -254,11 +256,12 @@ function PluginPage({ form }: { form: DeploymentForm }) {
 }
 
 /** The native plugin settings remain useful in both deployment modes. */
-export function PluginConfig({ t, view, form, onOpenManager }: {
-  t: T; view: 'page' | 'summary'; form: DeploymentForm; onOpenManager?: (area: ManagerArea) => void
+export function PluginConfig({ t, view, form, daily, onOpenManager }: {
+  t: T; view: 'page' | 'summary'; form: DeploymentForm; daily?: ReactNode; onOpenManager?: (area: ManagerArea) => void
 }) {
   const { mode, error } = usePanelMode()
   if (view !== 'page') return null
+  if (mode === 'daily') return <>{daily}</>
   return <div className="dt-embedded dt-plugin-settings"><style>{STYLES}</style>
     {mode === 'manager' ? <ManagerPluginPage t={t} form={form} onOpenManager={onOpenManager} />
       : mode === 'standalone' ? <PanelProvider t={t} interval={10_000}><PluginPage form={form} /></PanelProvider>

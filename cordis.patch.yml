@@ -4,7 +4,8 @@
       name: aiws-next/local-work
     - id: aiws-next
       name: aiws-next
-      disabled: true
+      config:
+        dailyView: true
     - id: aiws-next-github
       name: aiws-next/github-watch
       disabled: true
@@ -193,21 +194,18 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-    # A person can opt into this Session when a complex non-development task needs an AI Workspace supervisor. The
-    # controller deliberately has no shell, filesystem, web, delegation or skill tools; aiws-next registers its narrow
-    # `work_*` control-plane tools and creates bounded workers for the actual work.
     - id: aiws-next-work-controller-preset
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: aiws-next-work-controller
         name: AI Workspace 工作主控
-        description: 手动选择，用于拆分、派发、跟踪和验收 AI Workspace 任务；不直接操作本机文件或命令。
+        description: 接单、拆分、派发、跟踪和验收 AI Workspace 的日常工作。
         order: 92
         plugins:
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
             config:
-              maxBytes: 65536
+              prefix: 你是 AI Workspace 的工作主控，对用户拿到的结果负责。先弄清归属、材料、交付物和验收条件，委派制作，读回实际文件并逐条核对。发现遗漏就指出依据并安排修订，交付时给出文件、版本和待确认事项。
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: compaction
@@ -227,3 +225,23 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+          - id: aiws-next-controller-tools
+            name: aiws-next/local-work
+            config:
+              role: controller
+    - id: aiws-next-work-step-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: aiws-next-work-step
+        name: AI Workspace 步骤执行者
+        description: 由主控按任务创建，读取该步骤的输入并提交产物。
+        order: 93
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: 你是 AI Workspace 的步骤执行者。按派工要求读取本步骤的输入，引用来源，在本步骤提交可核验的产物。
+          - id: aiws-next-step-tools
+            name: aiws-next/local-work
+            config:
+              role: worker

@@ -1,7 +1,7 @@
 /** Reads the live deployment mode and updates open views after a confirmed local transition. */
 import { useEffect, useState } from 'react'
 
-export type PanelMode = 'standalone' | 'manager'
+export type PanelMode = 'daily' | 'standalone' | 'manager'
 interface LiveMode { mode: PanelMode; desktopMultiRepository?: boolean; modeSwitchBlocked?: string; modeSwitchError?: string }
 const MODE_CHANGED = 'aiws-next:mode-changed'
 
@@ -11,7 +11,7 @@ async function readMode(signal: AbortSignal): Promise<LiveMode | undefined> {
   if (response.status === 404) return undefined
   if (!response.ok) throw new Error(`Request failed (${response.status})`)
   const value = await response.json() as Partial<LiveMode>
-  return { ...value, mode: value.mode === 'manager' ? 'manager' : 'standalone' }
+  return { ...value, mode: value.mode === 'manager' || value.mode === 'daily' ? value.mode : 'standalone' }
 }
 
 /** Wait for the host to serve the requested mode before switching the visible panel. */

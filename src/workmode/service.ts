@@ -1,8 +1,9 @@
 import { isAbsolute, join } from 'node:path'
-import { WorkGraphStore, type WorkAgent, type WorkGraphLedger } from './store.ts'
+import { WorkGraphStore, type WorkAgent, type WorkGraphLedger, type GraphStorage } from './store.ts'
 
 export type NodeSource = 'dsh' | 'bridge' | 'workspace' | 'supervisor'
 export type NodeStatus = 'blocked' | 'ready' | 'dispatching' | 'running' | 'stopping' | 'stopped' | 'succeeded' | 'failed' | 'superseded'
+export const BRIDGE_PROTOCOL_PENDING = '等待协议回报'
 
 export interface ArtifactReference {
   ref: string
@@ -35,6 +36,7 @@ export interface PreviousAttempt {
 export interface WorkNode {
   id: string
   title: string
+  description?: string
   source: NodeSource
   plannedAgent: string
   dependencies: string[]
@@ -71,7 +73,21 @@ export interface WorkGraph {
 }
 
 export interface WorkEvent { at: string; type: string; nodeId?: string; summary: string; dedupeKey?: string }
-export interface NodeInput { id: string; title: string; source: NodeSource; plannedAgent: string; dependencies?: string[] }
+export interface NodeInput { id: string; title: string; description?: string; source: NodeSource; plannedAgent: string; dependencies?: string[] }
+/** A project-selection question that has been shown to a person but not yet answered. */
+export interface PendingWorkIntake {
+  request: { id: string; text: string }
+  choices: {
+    status: 'candidates'
+    match: 'none' | 'ambiguous'
+    reason: string
+    intent: string
+    projects?: { project_id: string; name: string; aliases?: string[] }[]
+    tasks?: { job_id: string; title: string; project_ids?: string[] }[]
+    closed_tasks?: { job_id: string; title: string; project_ids?: string[] }[]
+    has_more_projects?: boolean
+  }
+}
 export interface StartClaim { node: WorkNode; repeated: boolean }
 export interface RunAttempt {
   jid: string
@@ -83,18 +99,23 @@ export interface RunAttempt {
 
 /** Identifies a graph transition that cannot be applied to the current task. */
 export class WorkGraphError extends Error {}
-export interface WorkGraphServiceOptions { stateFile: string; now?: () => Date }
+export type WorkGraphServiceOptions = ({ stateFile: string } | { storage: GraphStorage<WorkGraph> }) & { now?: () => Date }
+type SettingsMethod = 'rememberProject' | 'preferredProject' | 'agents' | 'configureAgents' | 'pendingIntake' | 'savePendingIntake' | 'clearPendingIntake'
+type JobMethod = Exclude<keyof WorkGraphService, SettingsMethod | 'listGraphs' | 'recoverRunning'>
+export type WorkGraphs = Pick<WorkGraphService, SettingsMethod> & {
+  [K in JobMethod]: (...args: Parameters<WorkGraphService[K]>) => ReturnType<WorkGraphService[K]> | Promise<ReturnType<WorkGraphService[K]>>
+}
 
 /**
  * Execution graph service for the local DSH work mode.
  * It records only orchestration evidence and references to AI Workspace artifacts.
  */
 export class WorkGraphService {
-  private readonly store: WorkGraphStore<WorkGraph>
+  private readonly store: GraphStorage<WorkGraph>
   private readonly now: () => Date
 
   constructor(options: WorkGraphServiceOptions) {
-    this.store = new WorkGraphStore(options.stateFile)
+    this.store = 'storage' in options ? options.storage : new WorkGraphStore(options.stateFile)
     this.now = options.now ?? (() => new Date())
   }
 
@@ -112,6 +133,30 @@ export class WorkGraphService {
 
   agents(): WorkAgent[] { return Object.values(this.ledger().agents) }
 
+  rememberProject(sessionId: string, jid: string, projectId: string, messageId?: string): void {
+    this.mutate(ledger => {
+      const sessions = ledger.sessions ?? (ledger.sessions = {})
+      sessions[sessionId] = {jid, projectId, messageId}
+    })
+  }
+  preferredProject(sessionId: string) { return this.ledger().sessions?.[sessionId] }
+
+  pendingIntake(sessionId: string): PendingWorkIntake | undefined {
+    const value=this.ledger().intake?.[sessionId]
+    return value ? structuredClone(value as PendingWorkIntake) : undefined
+  }
+
+  savePendingIntake(sessionId: string, intake: PendingWorkIntake): void {
+    this.mutate(ledger => {
+      const pending=ledger.intake ?? (ledger.intake={})
+      pending[sessionId]=structuredClone(intake)
+    })
+  }
+
+  clearPendingIntake(sessionId: string): void {
+    this.mutate(ledger => { if (ledger.intake) delete ledger.intake[sessionId] })
+  }
+
   createGraph(input: { jid: string; title: string; workRoot: string; nodes: NodeInput[] }): WorkGraph {
     if (!input.jid || !input.title || !isAbsolute(input.workRoot)) throw new WorkGraphError('jid、标题和 AI Workspace 受控工作目录是必填项')
     return this.mutate(ledger => {
@@ -125,7 +170,40 @@ export class WorkGraphService {
     })
   }
 
+  /** Replaces an entirely unstarted draft plan while retaining an audit event for the prior version. */
+  replaceDraftPlan(jid: string, input: { expectedVersion: number; nodes: NodeInput[]; reason: string }): WorkGraph {
+    if (!Number.isInteger(input.expectedVersion) || input.expectedVersion < 1) throw new WorkGraphError('调整计划需要当前任务图版本号')
+    if (!input.reason.trim()) throw new WorkGraphError('调整计划需要说明原因')
+    return this.mutate(ledger => {
+      const graph = this.mustGraph(ledger, jid)
+      this.assertNotDelivered(graph)
+      const fingerprint = JSON.stringify(input.nodes.map(node => ({
+        id: node.id, title: node.title, source: node.source, plannedAgent: node.plannedAgent, dependencies: node.dependencies ?? [],
+      })))
+      const dedupeKey = 'plan:' + input.expectedVersion + ':' + fingerprint
+      if (graph.events.some(event => event.dedupeKey === dedupeKey)) return structuredClone(graph)
+      if (graph.version !== input.expectedVersion) throw new WorkGraphError('任务图已更新到版本 ' + graph.version + '，请先读取当前计划再调整')
+      if (Object.values(graph.nodes).some(node => node.attempt > 0 || !['blocked','ready'].includes(node.status))) {
+        throw new WorkGraphError('已有节点已启动或结束，不能覆盖任务图；请追加或退回修订节点')
+      }
+      const at = this.time()
+      const nodes: Record<string, WorkNode> = {}
+      for (const item of input.nodes) {
+        this.validateNodeInput(item, nodes)
+        nodes[item.id] = { ...item, dependencies:[...(item.dependencies ?? [])], status:'blocked', attempt:0, artifacts:[], updatedAt:at }
+      }
+      this.assertAcyclic(nodes)
+      const prior = Object.values(graph.nodes).map(node => node.id + ' ' + node.title + '（' + node.source + '/' + node.plannedAgent + '）').join('；')
+      graph.nodes = nodes
+      graph.version++
+      this.refreshReady(graph)
+      this.event(graph, 'plan_replanned', '计划 v' + input.expectedVersion + ' 已调整为 v' + graph.version + '。原因：' + input.reason + '。上一版：' + prior, dedupeKey)
+      return structuredClone(graph)
+    })
+  }
+
   graph(jid: string): WorkGraph { return structuredClone(this.mustGraph(this.ledger(), jid)) }
+  findGraph(jid: string): WorkGraph | undefined { return this.store.snapshot().graphs[jid] }
   listGraphs(): WorkGraph[] { return Object.values(this.ledger().graphs).map(graph => structuredClone(graph)) }
   /** UI-safe snapshot. Artifact refs are opaque AI Workspace references, never file contents. */
   snapshot(jid: string): WorkGraph { return this.graph(jid) }
@@ -133,6 +211,34 @@ export class WorkGraphService {
   addNode(jid: string, node: NodeInput, reason: string): WorkGraph {
     return this.mutate(ledger => { const graph = this.mustGraph(ledger, jid); this.assertNotDelivered(graph); this.validateNodeInput(node, graph.nodes); const at = this.time()
       graph.nodes[node.id] = { ...node, dependencies: [...(node.dependencies ?? [])], status: 'blocked', attempt: 0, artifacts: [], updatedAt: at }; this.assertAcyclic(graph.nodes); this.changed(graph, 'node_added', node.id, reason); this.refreshReady(graph); return structuredClone(graph) })
+  }
+
+  /** Retire a never-started step and let its waiting successors follow the original prerequisites. */
+  retireStep(jid: string, nodeId: string, reason: string, expectedVersion: number): WorkGraph {
+    if (!reason.trim()) throw new WorkGraphError('请说明移除步骤的原因')
+    return this.mutate(ledger => {
+      const graph = this.mustGraph(ledger, jid)
+      this.assertNotDelivered(graph)
+      const node = this.mustNode(graph, nodeId)
+      const key = 'retire:' + expectedVersion + ':' + nodeId + ':' + reason
+      if (graph.events.some(event => event.dedupeKey === key)) return structuredClone(graph)
+      if (graph.version !== expectedVersion) throw new WorkGraphError('任务图已更新，请打开当前版本再调整')
+      if (node.attempt || !['ready','blocked'].includes(node.status)) throw new WorkGraphError('仅可移除尚未启动的步骤')
+      const downstream = Object.values(graph.nodes).filter(n => n.status !== 'superseded' && n.dependencies.includes(nodeId))
+      if (downstream.some(n => !['ready','blocked'].includes(n.status))) throw new WorkGraphError('后续步骤已开始，不能移除该前置步骤')
+      node.status = 'superseded'
+      node.reason = reason
+      node.updatedAt = this.time()
+      for (const next of downstream) {
+        next.replacedDependencies = [...new Set([...(next.replacedDependencies ?? []), ...next.dependencies])]
+        next.dependencies = [...new Set(next.dependencies.flatMap(id => id === nodeId ? node.dependencies : [id]))]
+        next.status = 'blocked'
+        next.updatedAt = node.updatedAt
+      }
+      this.changed(graph, 'step_retired', nodeId, reason, key)
+      this.refreshReady(graph)
+      return structuredClone(graph)
+    })
   }
 
   /** Adds a revision as a new node, then redirects the named downstream node to it. */
@@ -155,13 +261,14 @@ export class WorkGraphService {
     })
   }
 
-  claimStart(jid: string, nodeId: string, dispatchKey: string): StartClaim {
+  claimStart(jid: string, nodeId: string, dispatchKey: string, expectedAttempt?: number): StartClaim {
     return this.mutate(ledger => {
       const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId)
       if (graph.delivery || graph.halt || Object.values(graph.nodes).some(n => n.status === 'stopped' || n.status === 'stopping')) throw new WorkGraphError('任务已停止或交付，不能继续派工')
       if (!dispatchKey) throw new WorkGraphError('派工键不能为空')
       if (node.dispatchKey === dispatchKey && ['dispatching', 'running'].includes(node.status)) return { node: structuredClone(node), repeated: true }
       if (node.status !== 'ready') throw new WorkGraphError(`节点 ${nodeId} 当前不能启动：${node.status}`)
+      if (expectedAttempt !== undefined && node.attempt !== expectedAttempt) throw new WorkGraphError('执行尝试已更新，请先核对当前运行')
       if (node.source === 'bridge') { const agent = ledger.agents[node.plannedAgent]; if (!agent?.available || !agent.enabled) throw new WorkGraphError(`本地代理当前不可派工：${node.plannedAgent}`) }
       if (!['dsh', 'bridge'].includes(node.source)) throw new WorkGraphError(`节点 ${nodeId} 不由执行器启动：${node.source}`)
       node.status = 'dispatching'; node.dispatchKey = dispatchKey; node.attempt++; node.updatedAt = this.time(); this.event(graph, 'node_claimed', `声明第 ${node.attempt} 次派工`, undefined, nodeId)
@@ -183,13 +290,28 @@ export class WorkGraphService {
   recordRun(jid: string, nodeId: string, dispatchKey: string, run: Omit<RunRecord, 'startedAt' | 'status'>): WorkNode {
     return this.mutate(ledger => {
       const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId)
-      if (node.dispatchKey !== dispatchKey || node.status !== 'dispatching') throw new WorkGraphError('运行回报没有匹配的派工声明')
+      if (node.dispatchKey !== dispatchKey) throw new WorkGraphError('运行回报没有匹配的派工声明')
+      if (node.run?.id === run.id && node.run.source === run.source && node.run.agent === run.agent) return structuredClone(node)
+      if (node.status !== 'dispatching') throw new WorkGraphError('运行回报没有匹配的派工声明')
       if (run.source !== node.source || (node.source === 'bridge' && run.agent !== node.plannedAgent)) throw new WorkGraphError('运行来源或执行者与计划不一致')
       node.run = { ...run, startedAt: this.time(), status: 'running' }; node.actualAgent = run.agent; node.actualProtocol = run.protocol
       node.status = graph.halt ? 'stopping' : 'running'; if (graph.halt) node.reason = graph.halt.reason; node.updatedAt = this.time()
       this.event(graph, 'run_started', `${run.source} 已返回运行编号 ${run.id}`, undefined, nodeId)
       if (graph.halt) this.event(graph, 'stop_requested', graph.halt.reason, `halt-run:${run.id}`, nodeId)
       return structuredClone(node)
+    })
+  }
+
+  /** Persist a Bridge run's first known protocol once while the run is active. */
+  observeRunProtocol(jid: string, nodeId: string, runId: string, protocol: string): void {
+    this.mutate(ledger => {
+      const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId)
+      if (node.run?.id !== runId || node.run.source !== 'bridge' || !['running', 'stopping'].includes(node.status) ||
+        ![BRIDGE_PROTOCOL_PENDING, 'unknown'].includes(node.run.protocol) || !['acp', 'exec'].includes(protocol.toLowerCase())) return
+      node.run.protocol = protocol
+      node.actualProtocol = protocol
+      node.updatedAt = this.time()
+      this.event(graph, 'run_protocol_observed', `已回读运行协议 ${protocol}`, `protocol:${runId}`, nodeId)
     })
   }
 
@@ -200,6 +322,7 @@ export class WorkGraphService {
       if (node.run?.id !== runId || node.status !== 'running') throw new WorkGraphError('完成回报不是当前运行')
       if (input.succeeded && (!input.artifacts?.length || input.artifacts.some(artifact => !this.validArtifact(artifact)))) throw new WorkGraphError('成功完成必须含有可核对的产物引用和 SHA-256')
       node.status = input.succeeded ? 'succeeded' : 'failed'; node.artifacts = input.artifacts ? structuredClone(input.artifacts) : []; node.run = { ...node.run, protocol: input.actualProtocol ?? node.run.protocol, status: input.succeeded ? 'succeeded' : 'failed', endedAt: this.time(), error: input.error }; node.actualProtocol = node.run.protocol; node.updatedAt = this.time()
+      if (!input.succeeded || graph.events.some(event => event.dedupeKey === `awaiting:${runId}`)) node.reason = input.error
       this.event(graph, input.succeeded ? 'run_succeeded' : 'run_failed', input.succeeded ? '执行产物已回写，等待验收' : input.error ?? '执行失败', input.outcomeKey, nodeId); this.refreshReady(graph)
       return structuredClone(graph)
     })
@@ -229,7 +352,16 @@ export class WorkGraphService {
     return this.mutate(ledger => {
       const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId); const artifact = this.mustNode(graph, artifactNodeId)
       if (node.source !== 'supervisor' || node.status !== 'ready') throw new WorkGraphError('主控检查节点尚未就绪')
-      if (!node.dependencies.includes(artifactNodeId) || artifact.status !== 'succeeded') throw new WorkGraphError('主控检查必须指向已完成的直接前置产物')
+      const inputs = new Set(node.dependencies)
+      const isFinal = !Object.values(graph.nodes).some(step => step.status !== 'superseded' && step.dependencies.includes(node.id))
+      if (isFinal) {
+        // The last dependency can be an independent review report. Deliver the inspected work product in that chain.
+        for (const dependency of inputs) for (const parent of graph.nodes[dependency]?.dependencies ?? []) inputs.add(parent)
+      }
+      if (!inputs.has(artifactNodeId) || artifact.status !== 'succeeded' || artifact.acceptance?.status === 'returned'
+        || [...inputs].some(id => graph.nodes[id]?.revisionOf === artifactNodeId && graph.nodes[id]?.status !== 'superseded')) {
+        throw new WorkGraphError('请选择本次检查所依赖、已完成且未被修订替代的产物')
+      }
       const known = artifact.artifacts.map(item => item.sha256).sort()
       if (!hashes.length || [...hashes].sort().join(',') !== known.join(',') || !evidence) throw new WorkGraphError('主控检查必须读回完整目标产物并保存凭证')
       if (artifact.observed?.hashes.join(',') !== known.join(',')) throw new WorkGraphError('请先读回该版本的全部文件')
@@ -248,7 +380,7 @@ export class WorkGraphService {
       const graph = this.mustGraph(ledger, jid)
       this.assertNotDelivered(graph)
       const repeated = graph.nodes[revision.id]
-      if (repeated) {
+      if (repeated?.revisionOf) {
         if (repeated.revisionOf !== artifactNodeId || repeated.plannedAgent !== revision.plannedAgent || repeated.reason !== revision.reason) throw new WorkGraphError('修订编号已被另一决定使用')
         return structuredClone(graph)
       }
@@ -258,18 +390,28 @@ export class WorkGraphService {
       if (!hashes.length || [...hashes].sort().join(',') !== known.join(',') || !evidence) throw new WorkGraphError('退回必须绑定完整读回产物')
       if (artifact.observed?.hashes.join(',') !== known.join(',')) throw new WorkGraphError('请先读回该版本的全部文件')
       if (revision.revisionOf !== artifactNodeId || !['bridge','dsh'].includes(revision.source)) throw new WorkGraphError('修订必须指向退回的原产物和可派工执行者')
-      this.validateNodeInput(revision, graph.nodes)
+      if (repeated && (repeated.attempt > 0 || !['blocked','ready'].includes(repeated.status)
+        || repeated.source !== revision.source || repeated.plannedAgent !== revision.plannedAgent
+        || !repeated.dependencies.some(id => id === reviewNodeId || id === artifactNodeId))) {
+        throw new WorkGraphError('已有步骤无法作为本次修订，请选尚未运行且依赖初稿或本次检查的同一执行者步骤')
+      }
+      const revisionDependencies = [...new Set([...(repeated?.dependencies ?? []), ...(revision.dependencies ?? []), artifactNodeId, reviewNodeId])]
+      if (!repeated) this.validateNodeInput({...revision,dependencies:revisionDependencies}, graph.nodes)
       const at = this.time(); artifact.acceptance = { status: 'returned', ...artifact.observed }; artifact.reason = revision.reason
       review.acceptance = { status: 'returned', hashes: known, evidence: revision.reason, at }; review.status = 'succeeded'; review.artifacts = structuredClone(artifact.artifacts); review.reason = revision.reason; review.updatedAt = at
-      graph.nodes[revision.id] = { ...revision, dependencies: [...(revision.dependencies ?? [artifactNodeId, reviewNodeId])], revisionOf: revision.revisionOf, status: 'blocked', attempt: 0, artifacts: [], updatedAt: at }
+      graph.nodes[revision.id] = { ...repeated, ...revision, dependencies: revisionDependencies, revisionOf: artifactNodeId, status: 'blocked', attempt: 0, artifacts: [], updatedAt: at }
       const affected = Object.values(graph.nodes).filter(target =>
         target.id !== reviewNodeId && target.id !== revision.id && ['ready','blocked'].includes(target.status)
         && target.dependencies.some(id => id === artifactNodeId || id === reviewNodeId))
       for (const targetId of new Set([...revision.redirects, ...affected.map(target => target.id)])) {
+        if (targetId === revision.id) continue
         const target = this.mustNode(graph, targetId)
         if (!['ready','blocked'].includes(target.status)) throw new WorkGraphError(`已派出节点不能无声改接：${targetId}`)
         const replaces = (id: string) => id === revision.revisionOf || id === reviewNodeId
-        if (!target.dependencies.some(replaces)) throw new WorkGraphError('待改接步骤并不依赖本次退回的稿件或检查')
+        if (!target.dependencies.some(replaces)) {
+          if (target.dependencies.includes(revision.id)) continue
+          throw new WorkGraphError('待改接步骤并不依赖本次退回的稿件或检查')
+        }
         target.replacedDependencies = [...new Set([...(target.replacedDependencies ?? []), ...target.dependencies])]
         target.dependencies = [...new Set(target.dependencies.map(id => replaces(id) ? revision.id : id))]; target.status = 'blocked'; target.updatedAt = at
       }
@@ -288,7 +430,7 @@ export class WorkGraphService {
       }
       if (graph.halt || Object.values(graph.nodes).some(node => ['stopping', 'stopped'].includes(node.status))) throw new WorkGraphError('任务已停止或停止待确认，不能交付')
       if (final.source !== 'supervisor' || final.status !== 'succeeded') throw new WorkGraphError('只有完成的最终主控验收节点可以交付')
-      if (Object.values(graph.nodes).some(n => n.dependencies.includes(finalNodeId) || !['succeeded', 'superseded'].includes(n.status))) throw new WorkGraphError('任务仍有待处理节点，或本次验收不是最后一步')
+      if (Object.values(graph.nodes).some(n => n.status !== 'superseded' && (n.dependencies.includes(finalNodeId) || n.status !== 'succeeded'))) throw new WorkGraphError('任务仍有待处理节点，或本次验收不是最后一步')
       const accepted = final.acceptance?.status === 'accepted' ? final.acceptance.hashes : []
       if (!hashes.length || [...hashes].sort().join(',') !== [...accepted].sort().join(',') || !evidence) throw new WorkGraphError('交付必须引用最终验收指定的完整哈希')
       graph.delivery = { hashes: [...hashes].sort(), evidence, at: this.time() }; this.event(graph, 'local_delivery_recorded', evidence, undefined, finalNodeId)
@@ -306,16 +448,31 @@ export class WorkGraphService {
     })
   }
 
-  reassign(jid: string, nodeId: string, agentId: string, reason: string): WorkGraph {
+  reassign(jid: string, nodeId: string, agentId: string | undefined, reason: string, source?: 'bridge' | 'dsh'): WorkGraph {
     return this.mutate(ledger => {
-      const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId); const agent = ledger.agents[agentId]
+      const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId)
       this.assertNotDelivered(graph)
-      if (node.source !== 'bridge' || !['blocked', 'ready', 'failed'].includes(node.status)) throw new WorkGraphError('只能改派尚未启动或已失败的本地节点')
-      if (!agent?.available || !agent.enabled) throw new WorkGraphError(`本地代理当前不可派工：${agentId}`)
+      if (graph.halt || Object.values(graph.nodes).some(n => n.status === 'stopped' || n.status === 'stopping')) {
+        throw new WorkGraphError('任务已停止或停止待确认，不能继续改派')
+      }
+      if (node.source !== 'bridge' && node.source !== 'dsh') throw new WorkGraphError('该节点不由执行器派工')
+      if (node.source === 'dsh' ? node.status !== 'failed' : !['blocked', 'ready', 'failed'].includes(node.status)) {
+        throw new WorkGraphError('只能改派未启动的 Bridge 节点或确认失败的执行节点')
+      }
+      const executor = source ?? node.source
+      if (executor === 'dsh' && (node.source !== 'dsh' || (agentId && agentId !== node.plannedAgent))) {
+        throw new WorkGraphError('原生重试沿用当前 DSH 工作步骤和执行者')
+      }
+      const agent = agentId ?? (executor === node.source ? node.plannedAgent : undefined)
+      if (!agent) throw new WorkGraphError('请指定步骤的执行者')
+      if (executor === 'bridge' && (!ledger.agents[agent]?.available || !ledger.agents[agent]?.enabled)) {
+        throw new WorkGraphError(`本地代理当前不可派工：${agent}`)
+      }
       const previous = node.run ? { attempt: node.attempt, run: structuredClone(node.run), artifacts: structuredClone(node.artifacts),
         observed: node.observed && structuredClone(node.observed), acceptance: node.acceptance && structuredClone(node.acceptance), reason: node.reason } : undefined
       if (previous) node.previousAttempts = [...(node.previousAttempts ?? []), previous]
-      node.plannedAgent = agentId; node.dispatchKey = undefined; node.run = undefined; node.actualAgent = undefined; node.actualProtocol = undefined
+      node.source = executor; node.plannedAgent = agent; node.dispatchKey = undefined; node.run = undefined
+      node.actualAgent = undefined; node.actualProtocol = undefined
       node.artifacts = []; node.observed = undefined; node.acceptance = undefined; node.reason = undefined
       node.status = node.dependencies.every(id => graph.nodes[id]?.status === 'succeeded') ? 'ready' : 'blocked'; node.updatedAt = this.time()
       this.changed(graph, 'node_reassigned', nodeId, previous ? `${reason}；已保留第 ${previous.attempt} 次运行与候选产物` : reason); return structuredClone(graph)

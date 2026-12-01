@@ -14,9 +14,19 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export const name = 'aiws-next'
-export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
+export const inject = ['agents', 'sessionQuery', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
 export { Config }
 export async function apply(ctx: Context, config: DeploymentConfig): Promise<void> {
+  // DSH discovers browser modules from active root package entries.
+  if (config.dailyView && config.mode !== 'manager' && !config.managed) {
+    ctx.webServer.register({ kind: 'exact', path: '/orchestrator/mode', handler: (req, res) => {
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('Content-Type', 'application/json')
+      res.statusCode = req.method === 'GET' ? 200 : 405
+      res.end(JSON.stringify(req.method === 'GET' ? {mode:'daily'} : {error:'Method not allowed'}))
+    } })
+    return
+  }
   const machine = machineOf(config)
   const desktopAvailable = config.mode === 'standalone' && !config.managed && ctx.webServer?.host === '127.0.0.1'
   const desktopRequested = desktopAvailable && config.desktopMultiRepository.get()

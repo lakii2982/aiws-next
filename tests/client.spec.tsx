@@ -11,9 +11,9 @@ import { SettingsSchema } from '../src/policy.ts'
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: () => string }; component: ComponentType<Record<string, unknown>> }
+type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: string | (() => string); inject?: (id: string) => Record<string, unknown> }; component: ComponentType<Record<string, unknown>> }
 const t = ((key: keyof typeof zh) => zh[key] ?? key) as never
-function fixture(listed: string[]) {
+function fixture(listed: string[], call = vi.fn()) {
   const entries: Entry[] = []
   const dictionaries: Record<string, unknown> = {}
   const ctx = {
@@ -21,7 +21,8 @@ function fixture(listed: string[]) {
     locale: { register: (ns: string, value: unknown) => { dictionaries[ns] = value; return () => {} }, bind: () => t },
     effect: (effect: () => unknown) => { effect() },
     sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: Object.fromEntries(listed.map(id => [id, {}])) }) }, refresh: vi.fn(async () => {}) },
-    uiWorkspace: { openSession: vi.fn() },
+    connection: { isLoopback: true, rpc: { call }, state: { subscribe: () => () => {}, getSnapshot: () => 'connected' } },
+    uiWorkspace: { openSession: vi.fn(), startSession: vi.fn() },
     layout: { selectPanel: vi.fn() },
     // Omit config form service so Deployment renders read-only.
     get: () => undefined,
@@ -52,15 +53,87 @@ const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
 }))
 afterEach(() => { vi.unstubAllGlobals() })
 
-it('registers a localized main panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
+it('registers the native task view and Local Agents settings beside the existing panels', () => {
   const { entries, dictionaries, main, nav } = fixture([])
-  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config'])
-  expect(entries[2]!.options).toMatchObject({ key: 'aiws-next#aiws-next', locale: 'dshSuperagent' })
+  expect(entries.map(entry => entry.options.name)).toEqual(['conversation.view', 'settings.section', 'main', 'sidebar.panellist', 'plugins.row.config'])
+  expect(entries[0]!.options).toMatchObject({ id: 'aiws-work-flow', order: 50, label: '任务流程图' })
+  expect(entries[1]!.options).toMatchObject({ id: 'aiws-local-agents', label: '本地代理' })
+  expect(entries[4]!.options).toMatchObject({ key: 'aiws-next#aiws-next', locale: 'dshSuperagent' })
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'aiws-next', locale: 'dshSuperagent' })
   expect(nav.options).toMatchObject({ id: 'aiws-next', order: 10, locale: 'dshSuperagent' })
-  expect(nav.options.label?.()).toBe('AIWS NEXT')
+  expect(typeof nav.options.label === 'function' && nav.options.label()).toBe('AIWS NEXT')
   expect(inject).toContain('layout')
+})
+
+it('only reads the flow when mounted, scopes each call to its current session and cancels on close', async () => {
+  const call = vi.fn(async (_path: string, _name: string, { args }: { args: { sessionId: string } }, _signal: AbortSignal) => ({
+    ok: true,
+    value: args.sessionId === 'opened'
+      ? { state: 'bound', jid: 'JOB-0123', snapshot: { title: '已接单任务', version: 0, status: '等待制定计划', nodes: [], edges: [] } }
+      : { state: 'unbound' },
+  }))
+  const { entries } = fixture([], call as never)
+  const flow = entries.find(entry => entry.options.id === 'aiws-work-flow')!
+  expect(call).not.toHaveBeenCalled()
+  const opened = await render(flow, flow.options.inject!('opened'))
+  try {
+    expect(opened.container.textContent).toContain('JOB-0123')
+    expect(opened.container.textContent).toContain('正在等待计划')
+    expect(call).toHaveBeenCalledExactlyOnceWith('/api', 'aiwsFlow/snapshot', { args: { sessionId: 'opened' } }, expect.any(AbortSignal))
+  } finally { opened.dispose() }
+  expect(call.mock.calls[0]![3].aborted).toBe(true)
+  const unbound = await render(flow, flow.options.inject!('new'))
+  try {
+    expect(unbound.container.textContent).toContain('当前会话尚未接单')
+    expect(unbound.container.textContent).not.toContain('JOB-0123')
+    expect(call).toHaveBeenLastCalledWith('/api', 'aiwsFlow/snapshot', { args: { sessionId: 'new' } }, expect.any(AbortSignal))
+  } finally { unbound.dispose() }
+})
+
+it('reads back add and remove results through the host RPC in the native settings entry', async () => {
+  let enabled = false
+  const call = vi.fn(async (_path: string, method: string, { args }: { args: { id?: string; enabled?: boolean; probe?: boolean } }) => {
+    if (method === 'aiwsFlow/setAgent') {
+      expect(args.id).toBe('codex')
+      enabled = args.enabled!
+      return { ok: true, value: true }
+    }
+    return { ok: true, value: [{ id: 'codex', name: 'Codex', protocol: 'CLI', available: true, enabled,
+      ...(args.probe ? { version: 'codex 1.0', credential: 'saved-login' } : {}) }] }
+  })
+  const { entries } = fixture([], call as never)
+  const view = await render(entries.find(entry => entry.options.id === 'aiws-local-agents')!, {})
+  try {
+    const select = (label: string) => view.container.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!
+    await act(async () => { select('添加 Codex').click() })
+    expect(view.container.textContent).toContain('已添加 Codex')
+    await act(async () => { select('移除 Codex').click() })
+    expect(view.container.textContent).toContain('已移除 Codex')
+    expect(call.mock.calls.map(([, method]) => method)).toEqual([
+      'aiwsFlow/listAgents', 'aiwsFlow/setAgent', 'aiwsFlow/listAgents', 'aiwsFlow/setAgent', 'aiwsFlow/listAgents',
+    ])
+    const check = [...view.container.querySelectorAll('button')].find(button => button.textContent?.trim() === '检查连接')!
+    await act(async () => { check.click() })
+    expect(call).toHaveBeenLastCalledWith('/api', 'aiwsFlow/listAgents', { args: { probe: true } }, expect.any(AbortSignal))
+    expect(view.container.textContent).toContain('codex 1.0 · 发现本地登录凭据')
+  } finally { view.dispose() }
+})
+
+it('opens only daily work and local-agent controls in the daily sidebar panel', async () => {
+  const fetchMode = vi.fn(async () => Response.json({ mode: 'daily' }))
+  vi.stubGlobal('fetch', fetchMode)
+  const call = vi.fn().mockResolvedValue({ ok: true, value: [] })
+  const { ctx, main } = fixture([], call)
+  const view = await render(main, { t })
+  try {
+    expect(view.container.textContent).toContain('任务流程图')
+    expect(view.container.textContent).toContain('本地代理')
+    expect(fetchMode.mock.calls).toHaveLength(1)
+    const start = [...view.container.querySelectorAll('button')].find(button => button.textContent === '进入工作主控')!
+    await act(async () => { start.click() })
+    expect(ctx.uiWorkspace.startSession).toHaveBeenCalledExactlyOnceWith(undefined, { agentPreset: 'aiws-next-work-controller' })
+  } finally { view.dispose() }
 })
 
 it('opens the exact manager area from native plugin settings and preserves it for the mounted panel', async () => {
