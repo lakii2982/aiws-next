@@ -34,10 +34,11 @@ def write(path, data):
 
 
 @contextmanager
-def exclusive(path):
+def release_lock(path, *, shared=False):
     with path.open('a+') as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError(f'Another operation is active at {path}; retry when it finishes') from error
         yield
@@ -48,8 +49,8 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def run(argv, cwd=None):
-    result = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, check=False)
+def run(argv, cwd=None, *, env=None, timeout=None):
+    result = subprocess.run(argv, cwd=cwd, env=env, timeout=timeout, text=True, capture_output=True, check=False)
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout).strip()[-1800:])
     return result.stdout
@@ -60,7 +61,7 @@ def stage_plugin(profile, archive):
     releases.mkdir(mode=0o700, exist_ok=True)
     digest = sha256(archive)
     final = releases / digest
-    with exclusive(releases / 'stage.lock'):
+    with release_lock(releases / 'stage.lock'):
         if (final / '.ready').is_file():
             return final
         with tempfile.TemporaryDirectory(dir=releases) as scratch:
@@ -81,7 +82,7 @@ def stage_plugin(profile, archive):
             root = scratch / 'package'
             manifest = json.loads((root / 'package.json').read_bytes())
             required = ['lib/client.js', 'lib/index.js', 'lib/local-work.js', 'lib/work-graph-migration.js',
-                        'cordis.patch.yml', 'scripts/work-readback.py']
+                        'lib/work-release-verification.js', 'cordis.patch.yml', 'scripts/work-readback.py']
             if manifest['name'] != 'aiws-next' or not all((root / item).is_file() for item in required):
                 raise RuntimeError('Incomplete AIWS NEXT plug-in archive')
             deps = scratch / 'dependencies'
@@ -103,11 +104,16 @@ def stage_core(boot, core, commit):
         return boot['prepare'](core, commit, Path(scratch))
 
 
-def activate_core(boot, core, workspace, commit, jid):
-    releases, state = boot['directories'](core, workspace)
+def staged_core(releases, commit):
     candidate = releases / commit
     if not (candidate / '.ready').is_file() or (candidate / '.ready').read_text() != commit:
         raise RuntimeError('Stage the requested Core before activation')
+    return candidate
+
+
+def activate_core(boot, core, workspace, commit, jid):
+    releases, state = boot['directories'](core, workspace)
+    candidate = staged_core(releases, commit)
     state.mkdir(parents=True, exist_ok=True)
     active = boot['current'](core, state)
     params = json.dumps({'jid': jid})
@@ -115,7 +121,7 @@ def activate_core(boot, core, workspace, commit, jid):
     result = boot['cli'](candidate, workspace, 'call', 'get_orchestration', '--params', params)
     if result['job_id'] != jid or result['revision'] != current['revision']:
         raise RuntimeError('Core releases disagree about the selected work record; retry after current activity')
-    with exclusive(state / 'session.lock'):
+    with release_lock(state / 'session.lock'):
         if boot['current'](core, state) != active:
             raise RuntimeError('Another release became active during checks; retry after inspecting it')
         if active == candidate:
@@ -140,7 +146,7 @@ def activate_core(boot, core, workspace, commit, jid):
 
 def rollback_core(boot, core, workspace, commit):
     _, state = boot['directories'](core, workspace)
-    with exclusive(state / 'session.lock'):
+    with release_lock(state / 'session.lock'):
         journal = state / 'upgrade.json'
         saved = json.loads(journal.read_text())
         if (saved['target'] != commit or saved.get('channel') != 'aiws-next'
@@ -158,17 +164,46 @@ def replace_link(link, value):
         temporary.replace(link)
 
 
-def switch_plugin(profile, release, check):
+def verify_plugin(release, candidate):
+    ready = release / '.ready'
+    if not ready.is_file() or ready.read_text() != release.name:
+        raise RuntimeError('Stage the requested plug-in archive before verification')
+    verification = release / 'lib/work-release-verification.js'
+    if not verification.is_file():
+        raise RuntimeError('The staged plug-in does not include the Core compatibility check')
+    cli = candidate / 'engine/.venv/bin/aiws'
+    mcp = candidate / 'engine/.venv/bin/aiws-mcp'
+    with tempfile.TemporaryDirectory(prefix='aiws-next-release-check-') as scratch:
+        scratch = Path(scratch).resolve()
+        workspace = scratch / 'workspace'
+        # Core's MCP launches CLI calls through this exact staged executable. The test
+        # gets neither the user's home/configuration nor the target workspace/launcher.
+        env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(scratch), 'TMPDIR': str(scratch),
+               'AIWS_WORKSPACE': str(workspace), 'AIWS_LAUNCHER': str(cli), 'DSH_HOME': str(scratch / 'dsh')}
+        try:
+            run([cli, '--workspace', workspace, 'init'], cwd=scratch, env=env, timeout=30)
+            report = json.loads(run(['node', verification, workspace, mcp], cwd=scratch, env=env, timeout=120))
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f'Plug-in compatibility check failed: {error}') from error
+    if report.get('checked') is not True or report.get('retryReusedJob') is not True or report.get('resumeReadOnly') is not True:
+        raise RuntimeError('Plug-in compatibility check did not verify intake, retry and read-only resume')
+    return report
+
+
+def switch_plugin(profile, release, check, verify):
     releases = release.parent
     link = profile / 'node_modules/aiws-next'
-    with exclusive(releases / 'switch.lock'):
-        if link.resolve() == release:
-            return {'plugin': str(release)}
+    with release_lock(releases / 'switch.lock'):
         if not (release / '.ready').is_file() or not link.is_symlink():
             raise RuntimeError('The staged archive and an existing linked AIWS NEXT install are required')
         # Check the selected migration and package before updating the profile.
-        if json.loads(run(check))['pending']:
+        verification = verify()
+        migration = json.loads(run(check))
+        if migration['pending']:
             raise RuntimeError('Import the selected legacy task before switching the plug-in')
+        result = {'plugin': str(release), 'verification': verification, 'migration': migration}
+        if link.resolve() == release:
+            return result
         manifest = profile / 'package.json'
         lockfiles = [profile / 'pnpm-lock.yaml', profile / 'node_modules/.pnpm/lock.yaml']
         dependency = f'link:{release.relative_to(profile).as_posix()}'
@@ -204,7 +239,7 @@ def switch_plugin(profile, release, check):
         except Exception:
             restore_plugin(profile, saved, link)
             raise
-        return {'plugin': str(release), 'previousLink': previous_link}
+        return {**result, 'previousLink': previous_link}
 
 
 def restore_plugin(profile, saved, link):
@@ -220,7 +255,7 @@ def restore_plugin(profile, saved, link):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['stage', 'activate-core', 'activate-plugin', 'rollback-core', 'rollback-plugin'])
+    parser.add_argument('action', choices=['stage', 'verify-plugin', 'activate-core', 'activate-plugin', 'rollback-core', 'rollback-plugin'])
     parser.add_argument('--workspace', type=Path, required=True)
     parser.add_argument('--launcher', type=Path, required=True)
     parser.add_argument('--profile-dir', type=Path, required=True)
@@ -240,14 +275,22 @@ def main():
     if args.action == 'stage':
         result = {'plugin': str(stage_plugin(profile, args.archive)),
                   'core': str(stage_core(boot, core, args.core_sha))}
+    elif args.action == 'verify-plugin':
+        releases, _ = boot['directories'](core, workspace)
+        result = verify_plugin(release, staged_core(releases, args.core_sha))
     elif args.action == 'activate-core':
         result = activate_core(boot, core, workspace, args.core_sha, args.job)
     elif args.action == 'activate-plugin':
         check = ['node', release / 'lib/work-graph-migration.js', '--workspace', workspace,
                  '--launcher', args.launcher, '--job', args.job, '--check']
-        result = switch_plugin(profile, release, check)
+        releases, state = boot['directories'](core, workspace)
+        candidate = staged_core(releases, args.core_sha)
+        with release_lock(state / 'session.lock', shared=True):
+            if boot['current'](core, state) != candidate:
+                raise RuntimeError('Activate the paired Core release before switching the plug-in')
+            result = switch_plugin(profile, release, check, lambda: verify_plugin(release, candidate))
     elif args.action == 'rollback-plugin':
-        with exclusive(release.parent / 'switch.lock'):
+        with release_lock(release.parent / 'switch.lock'):
             saved = json.loads((release / 'profile-switch.json').read_text())
             restore_plugin(profile, saved, profile / 'node_modules/aiws-next')
             result = {'plugin': saved['previousLink']}

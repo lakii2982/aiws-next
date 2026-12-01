@@ -13,6 +13,7 @@ import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-se
 import { realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { captureCurrentSessionInventory } from './session-inventory.ts'
 import { archiveConfirmation, archiveSelectionLimit, SessionArchive } from './session-archive.ts'
 import { z } from 'zod'
@@ -35,6 +36,11 @@ const nodeId = z.string().trim().regex(/^[a-z][a-z0-9_-]{0,63}$/).describe('步�
 const childPrefix = 'aiws-work-exec:'
 const workerId = (dispatchKey: string) => (childPrefix + dispatchKey) as SessionId
 const idMatches = (text: string, pattern: RegExp) => [...new Set(Array.from(text.matchAll(pattern), match => match[0].toUpperCase()))]
+const needsTask = { status: 'needs_task', next: '请先在当前工作主控会话中用 work_open 打开这个任务。' } as const
+const intakeBinding = z.discriminatedUnion('state', [
+  z.object({session_id:z.string(),state:z.literal('unbound'),jid:z.undefined().optional()}),
+  z.object({session_id:z.string(),state:z.literal('bound'),jid:z.string().min(1)}),
+])
 
 function requestKey(sessionId: string, messageId: string) {
   return createHash('sha256').update(['aiws-next', sessionId, messageId].join('\u0000')).digest('hex')
@@ -68,17 +74,37 @@ function latestHumanRequest(controller: Agent): HumanRequest | undefined {
   return text ? {id:String(event.data.id),text} : undefined
 }
 
-function choiceMatches(text: string, choices: {project_id:string;name:string;aliases?:string[]}[]) {
-  const folded = text.trim().toLocaleLowerCase()
-  const selected = folded.replace(/^(?:选择|选定|选)\s*/u, '').trim()
+function selectionText(text: string) {
+  return text.trim().toLocaleLowerCase().replace(/^(?:选择|选定|选)\s*/u, '').trim()
+}
+
+function choiceMatches(text: string, choices: {project_id:string;name:string;aliases?:string[]}[], exactOnly = false) {
+  const folded = text.toLocaleLowerCase()
+  const selected = selectionText(text)
   const namesFor = (choice: typeof choices[number]) => [choice.project_id, choice.name, ...(choice.aliases ?? [])]
     .map(value => value.trim().toLocaleLowerCase()).filter(Boolean)
   const exact = choices.filter(choice => namesFor(choice).includes(selected))
-  if (exact.length) return exact
+  if (exact.length || exactOnly) return exact
 
   const mentionedIds = idMatches(text, /\bPRJ-\d+\b/gi)
   if (mentionedIds.length) return choices.filter(choice => mentionedIds.includes(choice.project_id.toUpperCase()))
   return choices.filter(choice => namesFor(choice).some(name => folded.includes(name)))
+}
+
+function exactSelection(human: HumanRequest, pending: PendingWorkIntake) {
+  const projects = choiceMatches(human.text, pending.choices.projects ?? [], true)
+  const selected = selectionText(human.text)
+  const tasks = (pending.choices.tasks ?? []).filter(task => [task.job_id,task.title].some(value => value.trim().toLocaleLowerCase() === selected))
+  if (projects.length === 1 && tasks.length === 0) return {projectId:projects[0]!.project_id}
+  if (tasks.length === 1 && projects.length === 0) return {jid:tasks[0]!.job_id}
+}
+
+function replaysSelection(human: HumanRequest, pending: PendingWorkIntake, work: ControllerWork, selected: ReturnType<typeof exactSelection>) {
+  const jobs = idMatches(pending.request.text, /\bJOB-\d+\b/gi)
+  const projects = idMatches(pending.request.text, /\bPRJ-\d+\b/gi)
+  if (jobs.some(jid => jid !== work.jid) || projects.some(pid => pid !== work.bound.projectId)) return false
+  if (pending.request.id === human.id) return true
+  return selected?.projectId === work.bound.projectId || selected?.jid === work.jid
 }
 
 /** Hosts the opt-in work controller. It owns children until the plugin stops. */
@@ -94,7 +120,6 @@ export class LocalWorkMode {
   private closed = false
   private readonly coordinator: WorkCoordinator
   private readonly refreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private readonly pendingSelections = new Map<string, PendingWorkIntake>()
   private readonly notified = new Set<string>()
   private readonly archives = new WeakMap<Agent, SessionArchive>()
 
@@ -129,7 +154,7 @@ export class LocalWorkMode {
         description: '查看本机已发现的执行者、可用协议及是否已在工作区启用。',
         schema: z.object({jid: text}).strict(),
         execute: async ({jid}) => {
-          this.workFor(controller, jid)
+          await this.workFor(controller, jid)
           return this.coordinator.listAgents()
         },
       }),
@@ -138,7 +163,7 @@ export class LocalWorkMode {
         description: '只读核对已绑定项目的资料或任务过程材料，返回正文和版本哈希。',
         schema: z.object({jid: text, ref: text}).strict(),
         execute: async ({jid,ref}) => {
-          const {bound} = this.workFor(controller, jid)
+          const {bound} = await this.workFor(controller, jid)
           if (ref.startsWith('资料/') && bound.projectDir) return this.workspace.readArtifact(bound.projectDir,ref)
           if (ref.startsWith('过程材料/')) return this.workspace.readArtifact(bound.jobDir,ref)
           throw new Error('请选择当前项目资料或本任务过程材料')
@@ -149,7 +174,7 @@ export class LocalWorkMode {
         description: '仅当用户明确要求盘点当前会话所选目录的顶层文件时使用。把名称、大小和修改时间登记为当前任务的过程材料。不会读取文件内容、不会进入目录、不会跟随链接、不会删除、移动或归档任何文件。不得用它处理其他路径，项目或任务未打开时必须先请求选择。',
         schema: z.object({jid: text, scope: z.literal('current_session_root')}).strict(),
         execute: async ({jid}) => {
-          const work = this.workFor(controller, jid)
+          const work = await this.workFor(controller, jid)
           const cwd = controller.session.header.cwd
           if (typeof cwd !== 'string') throw new Error('当前会话未选择可盘点的目录')
           return await captureCurrentSessionInventory(work.bound.jobDir, cwd)
@@ -160,7 +185,7 @@ export class LocalWorkMode {
         description: '按文件名预览将已选本机目录的顶层文件移入本任务的可恢复归档区。只有在用户要求归档时使用。逐项展示源目录、目标目录、文件和版本，并原样展示确认句，等待用户在本会话回复。',
         schema: z.object({jid: text, files: z.array(z.string().min(1).max(255)).min(1).max(archiveSelectionLimit)}).strict(),
         execute: async ({jid, files}) => {
-          const context = this.archiveContext(controller, jid)
+          const context = await this.archiveContext(controller, jid)
           let archive = this.archives.get(controller)
           if (!archive) this.archives.set(controller, archive = new SessionArchive())
           return archive.preview(context, files, () => controller.session.snapshotEvents().length)
@@ -171,10 +196,10 @@ export class LocalWorkMode {
         description: '请求工作区执行当前版本的可恢复归档。只传预览编号，由工作区核验 DSH 本会话真人确认。核对工具回执，并报告逐项结果。',
         schema: z.object({jid: text, preview_id: z.string().regex(/^[0-9a-f]{24}$/u)}).strict(),
         execute: async ({jid, preview_id}, signal) => {
-          const context = this.archiveContext(controller, jid)
+          const context = await this.archiveContext(controller, jid)
           const archive = this.archives.get(controller)
           if (!archive) return {status: 'needs_preview'}
-          const currentWork = this.controllerWorks.get(controller.id)
+          const currentWork = context.work
           return archive.execute(context, preview_id, (floor, command) => {
             if (signal.aborted || this.closed || this.ctx.agents.get(controller.id) !== controller ||
                 this.controllerWorks.get(controller.id) !== currentWork ||
@@ -192,10 +217,12 @@ export class LocalWorkMode {
           agent: text, depends_on: z.array(nodeId).optional() }).strict()).min(1).max(24),
           expected_version: z.number().int().nonnegative().describe('首次登记可省略或填 0。调整已有计划时传当前版本。').optional(), reason: text.optional() }).strict(),
         execute: async args => {
-          const work = this.workFor(controller, args.jid)
+          const work = await this.lookupWork(controller, args.jid)
+          if (!work) return needsTask
           const nodes: NodeInput[] = args.nodes.map(node => ({ id: node.id, title: node.title, ...(node.description ? {description:node.description} : {}), source: node.source, plannedAgent: node.agent,
             dependencies: node.depends_on ?? [] }))
           const existing=await this.graph.findGraph(work.jid)
+          if (existing && existing.workRoot !== work.bound.jobDir) throw new Error('该任务图属于另一工作目录')
           if (existing && (args.expected_version === undefined || !args.reason)) {
             return { ...this.coordinator.view(existing),
               status:'current_plan', next:'这是当前计划。调整前请提供 expected_version 和具体 reason。' }
@@ -212,7 +239,8 @@ export class LocalWorkMode {
         schema: z.object({jid: text, id: nodeId, title: text, source: z.enum(['dsh','bridge','supervisor']), agent: text,
           depends_on: z.array(nodeId), reason: text}).strict(),
         execute: async args => {
-          this.workFor(controller, args.jid)
+          const work = await this.workFor(controller, args.jid)
+          await this.graphFor(work)
           return this.coordinator.view(await this.graph.addNode(args.jid, {id: args.id, title: args.title, source: args.source,
             plannedAgent: args.agent, dependencies: args.depends_on}, args.reason))
         },
@@ -222,7 +250,8 @@ export class LocalWorkMode {
         description: '在当前计划版本中撤下一个重复或已无必要的从未启动步骤，保留原步骤和撤下理由供审计。',
         schema: z.object({jid:text,node_id:nodeId,reason:text,expected_version:z.number().int().positive()}).strict(),
         execute: async args => {
-          this.workFor(controller, args.jid)
+          const work = await this.workFor(controller, args.jid)
+          await this.graphFor(work)
           return this.coordinator.view(await this.graph.retireStep(args.jid,args.node_id,args.reason,args.expected_version))
         },
       }),
@@ -231,7 +260,7 @@ export class LocalWorkMode {
         description: '启动已就绪的 DSH 或本地代理节点，按计划中登记的执行者派工。主控验收节点用 work_accept 或 work_return 结算。',
         schema: z.object({ jid: text, node_id: nodeId, instruction: text.describe('说明本步骤的事实、验收标准和文件名。执行者应把产物直接放在 outputs/。'), input_refs: z.array(z.string().trim().min(1).max(300)).max(16).optional() }).strict(),
         execute: async args => {
-          const work = this.workFor(controller, args.jid)
+          const work = await this.workFor(controller, args.jid)
           try {
             const run = await this.coordinator.dispatch(work.bound, args.node_id, args.instruction, this.adapter(controller), args.input_refs)
             if (!('repeated' in run) || !run.repeated) this.scheduleRefresh(controller, work, args.node_id)
@@ -247,8 +276,8 @@ export class LocalWorkMode {
         description: '读取当前任务图和实际运行记录。可用 refresh 查询在途 Bridge 运行或 DSH 子会话。',
         schema: z.object({ jid: text, refresh: z.boolean().optional() }).strict(),
         execute: async args => {
-          const work = this.controllerWorks.get(controller.id)
-          if (work?.jid !== args.jid) return {status:'needs_task',next:'请先用 work_open 打开本会话要查看的任务。'}
+          const work = await this.lookupWork(controller, args.jid)
+          if (!work) return needsTask
           return this.coordinator.taskView(work.bound, this.adapter(controller), args.refresh)
         },
       }),
@@ -257,7 +286,7 @@ export class LocalWorkMode {
         description: '只读检查一个已完成节点的登记产物并记录观察到的 SHA-256，供后续验收使用。',
         schema: z.object({ jid: text, node_id: nodeId }).strict(),
         execute: async args => {
-          const work = this.workFor(controller, args.jid)
+          const work = await this.workFor(controller, args.jid)
           return this.coordinator.inspect(work.bound, args.node_id)
         },
       }),
@@ -280,7 +309,8 @@ export class LocalWorkMode {
         schema: z.object({ jid: text, node_id: nodeId, agent: text.optional(), reason: text,
           source: z.enum(['dsh', 'bridge']).optional() }).strict(),
         execute: async args => {
-          this.workFor(controller, args.jid)
+          const work = await this.workFor(controller, args.jid)
+          await this.graphFor(work)
           return this.graph.reassign(args.jid, args.node_id, args.agent, args.reason, args.source)
         },
       }),
@@ -289,7 +319,7 @@ export class LocalWorkMode {
         description: '请求停止一个在途节点；省略 node_id 时先冻结整项任务的新派工，再向全部已知运行发出停止并等待确认。',
         schema: z.object({ jid: text, node_id: nodeId.optional(), reason: text }).strict(),
         execute: async args => {
-          const work = this.workFor(controller, args.jid)
+          const work = await this.workFor(controller, args.jid)
           return await this.coordinator.stop(work.bound, args.node_id, args.reason, this.adapter(controller))
         },
       }),
@@ -298,7 +328,7 @@ export class LocalWorkMode {
         description: '对已验收的最终节点执行宿主二次读回，并回写标准 AI Workspace 的本地交付检查点。',
         schema: z.object({ jid: text, final_node_id: nodeId, evidence: text }).strict(),
         execute: async args => {
-          const work = this.workFor(controller, args.jid)
+          const work = await this.workFor(controller, args.jid)
           return await this.coordinator.deliver(work.bound, args.final_node_id, args.evidence)
         },
       }),
@@ -307,24 +337,47 @@ export class LocalWorkMode {
         description: '打开当前任务的本地实时流程图。链接只展示该任务的节点、运行与产物引用。',
         schema: z.object({ jid: text }).strict(),
         execute: async ({ jid }) => {
-          const work = this.controllerWorks.get(controller.id)
-          if (work?.jid !== jid) return {status:'needs_task',next:'请先用 work_open 打开本会话要查看的任务。'}
+          const work = await this.lookupWork(controller, jid)
+          if (!work) return needsTask
           return { jid, url: await this.coordinator.panelUrl(work.bound, this.adapter(controller)) }
         },
       }),
-    ]
+    ].map(entry => entry.name === 'work_open' ? entry : {
+      ...entry,
+      execute: async (args, signal) => {
+        // Tool batches can carry work_open alongside a tool aimed at the old task.
+        const opening = this.opening.get(controller.id)
+        if (opening) {
+          const result = await opening
+          if (result.status === 'needs_selection') return result
+        }
+        const pending = this.graph.pendingIntake(controller.id)
+        if (pending && !await this.restoreAfterSelection(controller, pending)) return this.selectionResponse(pending, pending.choices.reason)
+        return entry.execute(args, signal)
+      },
+    })
   }
 
-  private archiveContext(controller: Agent, jid: string) {
-    const {bound} = this.workFor(controller, jid)
+  private async archiveContext(controller: Agent, jid: string) {
+    const work = await this.workFor(controller, jid)
     const cwd = controller.session.header.cwd
     if (controller.session.header.parentSession || typeof cwd !== 'string') throw new Error('请在主会话选择本机目录')
-    return {jid, cwd, jobDir: bound.jobDir, workspaceRoot: this.workspace.root}
+    return {jid, cwd, jobDir: work.bound.jobDir, workspaceRoot: this.workspace.root, work}
   }
 
-  private rememberSelection(sessionId: string, pending: PendingWorkIntake): void {
-    this.pendingSelections.set(sessionId,pending)
-    this.graph.savePendingIntake(sessionId,pending)
+  private async restoreAfterSelection(controller: Agent, pending: PendingWorkIntake): Promise<ControllerWork | undefined> {
+    const before = intakeBinding.safeParse(pending.choices.session_binding)
+    if (!before.success || before.data.session_id !== controller.id || controller.session.header.parentSession) return undefined
+    // A pending selection intentionally blocks the previous binding. Only a later Core binding for this exact session can supersede it.
+    const bound = await this.workspace.resumeSession(controller.id, this.graph.preferredProject(controller.id)).catch(() => undefined)
+    if (!bound || (before.data.state === 'bound' && before.data.jid === bound.jid) || this.closed ||
+        this.ctx.agents.get(controller.id) !== controller || !isDeepStrictEqual(this.graph.pendingIntake(controller.id),pending)) return undefined
+    const current = this.controllerWorks.get(controller.id)
+    const work = current?.jid === bound.jid && current.bound.projectId === bound.projectId && current.bound.jobDir === bound.jobDir
+      ? current : {jid:bound.jid,controller:controller.id,bound}
+    this.track(work)
+    this.restoredWorks.set(controller.id, Promise.resolve(work))
+    return work
   }
 
   private selectionResponse(pending: PendingWorkIntake, reason: string) {
@@ -350,11 +403,17 @@ export class LocalWorkMode {
       if (!current || current.jid !== receipt.jid) return {status:'needs_task',next:'会话已切换任务，请在新消息中明确要继续的任务。'}
       return this.openedResponse(current.bound)
     }
-    const pending = this.pendingSelections.get(controller.id) ?? this.graph.pendingIntake(controller.id)
+    const stored = this.graph.pendingIntake(controller.id)
+    const recovered = stored?.choices.session_binding ? await this.restoreAfterSelection(controller, stored) : undefined
+    const selected = stored && recovered ? exactSelection(human, stored) : undefined
+    if (stored && recovered && replaysSelection(human, stored, recovered, selected)) return this.openedWork(controller, recovered.bound, human.id)
+    // Replaying a choice for a different project or task still belongs to the original intake.
+    const pending = recovered && !selected ? undefined : stored
     const jobIds = idMatches(human.text, /\bJOB-\d+\b/gi)
     const projectIds = idMatches(human.text, /\bPRJ-\d+\b/gi)
-    const matches = choiceMatches(human.text, pending?.choices.projects ?? [])
-    const taskMatches = (pending?.choices.tasks ?? []).filter(task => human.text.trim() === task.title)
+    const matches = choiceMatches(human.text, stored?.choices.projects ?? [])
+    const normalized = selectionText(human.text)
+    const taskMatches = (pending?.choices.tasks ?? []).filter(task => normalized === task.title.trim().toLocaleLowerCase())
     const project = matches.length === 1 ? matches[0]!.project_id : projectIds[0] ??
       (args.project && human.text.toLocaleLowerCase().includes(args.project.toLocaleLowerCase()) ? args.project : undefined)
     const inheritedTask = pending?.choices.reason === 'choose_project_for_task'
@@ -372,7 +431,7 @@ export class LocalWorkMode {
         projects: projectIds.map(id => ({project_id: id, name: id})),
         tasks: jobIds.map(id => ({job_id: id, title: id})),
       }}
-      this.rememberSelection(controller.id, available)
+      this.graph.savePendingIntake(controller.id, available)
       return this.selectionResponse(available, reason)
     }
     if (pending && !jobIds.length && !taskMatches.length && !project) return this.selectionResponse(pending, pending.choices.reason)
@@ -380,14 +439,12 @@ export class LocalWorkMode {
       newTask: Boolean(project && !jid && args.new_task)})
     if ('jid' in bound) return this.openedWork(controller, bound, human.id)
     const selection = {request: original, choices:bound}
-    this.rememberSelection(controller.id, selection)
+    this.graph.savePendingIntake(controller.id, selection)
     return this.selectionResponse(selection,bound.reason)
   }
 
   private openedWork(controller: Agent, bound: BoundWork, messageId: string) {
     this.graph.rememberProject(controller.id, bound.jid, bound.projectId, messageId)
-    this.pendingSelections.delete(controller.id)
-    this.graph.clearPendingIntake(controller.id)
     const current = { jid: bound.jid, controller: controller.id, bound }
     this.track(current)
     this.restoredWorks.set(controller.id, Promise.resolve(current))
@@ -413,10 +470,28 @@ export class LocalWorkMode {
   listAgents(probe = false) { return this.coordinator.listAgents(probe) }
   setAgent(id: string, enabled: boolean) { return this.coordinator.setAgent(id, enabled) }
 
-  private workFor(controller: Agent, jid: string): ControllerWork {
-    const work = this.controllerWorks.get(controller.id)
-    if (!work || work.jid !== jid) throw new Error('请先在当前工作主控会话中用 work_open 打开这个任务')
+  private async lookupWork(controller: Agent, jid: string): Promise<ControllerWork | undefined> {
+    if (controller.session.header.parentSession || this.closed || this.ctx.agents.get(controller.id) !== controller) return undefined
+    const restored = await this.restore(controller.id)
+    if (this.closed || this.ctx.agents.get(controller.id) !== controller) return undefined
+    // A concurrent explicit opening takes precedence over the in-flight restore.
+    const active = this.controllerWorks.get(controller.id)
+    const work = active ?? restored
+    if (work?.jid !== jid) return undefined
+    if (!active) this.track(work)
     return work
+  }
+
+  private async workFor(controller: Agent, jid: string): Promise<ControllerWork> {
+    const work = await this.lookupWork(controller, jid)
+    if (!work) throw new Error(needsTask.next)
+    return work
+  }
+
+  private async graphFor(work: ControllerWork) {
+    const graph = await this.graph.snapshot(work.jid)
+    if (graph.workRoot !== work.bound.jobDir) throw new Error('该任务图属于另一工作目录')
+    return graph
   }
 
   private async restore(sessionId: string): Promise<ControllerWork | undefined> {
@@ -442,13 +517,16 @@ export class LocalWorkMode {
   }
 
   async recoverController(controller: Agent): Promise<void> {
+    if (controller.session.header.parentSession) return
     try {
-      const work = await this.restore(controller.id)
-      if (!work || this.closed || this.ctx.agents.get(controller.id) !== controller) return
+      const restored = await this.restore(controller.id)
+      if (!restored || this.closed || this.ctx.agents.get(controller.id) !== controller) return
       const current = this.controllerWorks.get(controller.id)
-      if (current && current.jid !== work.jid) return
-      this.track(current ?? work)
+      if (current && (current.jid !== restored.jid || current.bound.projectId !== restored.bound.projectId)) return
+      const work = current ?? restored
+      this.track(work)
       const graph = await this.graph.findGraph(work.jid)
+      if (graph && graph.workRoot !== work.bound.jobDir) throw new Error('该任务图属于另一工作目录')
       for (const node of Object.values(graph?.nodes ?? {})) {
         if (!this.owns(controller, work)) break
         if (node.status === 'dispatching' && node.source === 'dsh' && node.dispatchKey) {
@@ -473,16 +551,16 @@ export class LocalWorkMode {
   }
 
   private async completeReview(controller: Agent, jid: string, reviewNodeId: string, artifactNodeId: string, accepted: boolean, reason: string) {
-    this.workFor(controller, jid)
-    const artifact = (await this.graph.snapshot(jid)).nodes[artifactNodeId]
+    const work = await this.workFor(controller, jid)
+    const artifact = (await this.graphFor(work)).nodes[artifactNodeId]
     if (!artifact?.observed) throw new Error('请先用 work_inspect 读回该节点当前全部产物')
     return this.graph.completeSupervisor(jid, reviewNodeId, artifactNodeId, artifact.observed.hashes, artifact.observed.evidence, accepted, reason)
   }
 
   private async returnForRevision(controller: Agent, args: { jid: string; review_node_id: string; artifact_node_id: string; reason: string;
     revision: { id: string; title: string; source: 'dsh' | 'bridge'; agent: string; redirect_nodes?: string[] } }) {
-    this.workFor(controller, args.jid)
-    const artifact = (await this.graph.snapshot(args.jid)).nodes[args.artifact_node_id]
+    const work = await this.workFor(controller, args.jid)
+    const artifact = (await this.graphFor(work)).nodes[args.artifact_node_id]
     if (!artifact?.observed) throw new Error('请先用 work_inspect 读回该节点当前全部产物')
     return this.graph.returnWithRevision(args.jid, args.review_node_id, args.artifact_node_id, artifact.observed.hashes, artifact.observed.evidence, {
       id: args.revision.id, title: args.revision.title, source: args.revision.source, plannedAgent: args.revision.agent,
@@ -525,7 +603,7 @@ export class LocalWorkMode {
   }
 
   private owns(controller: Agent, work: ControllerWork): boolean {
-    return this.works.get(work.jid)?.controller === controller.id && this.controllerWorks.get(controller.id)?.jid === work.jid
+    return this.works.get(work.jid) === work && this.controllerWorks.get(controller.id) === work
       && this.ctx.agents.get(controller.id) === controller
   }
 

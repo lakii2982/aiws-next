@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 
 const archiveArea = '本机文件归档'
@@ -17,7 +17,7 @@ type Preview = {
   floor: number
   command: string
   source: Directory
-  job: Directory
+  job: Directory | {path: string; parent: Directory}
   files: FileVersion[]
   operation?: ReturnType<typeof executePlan>
   finished?: boolean
@@ -69,6 +69,11 @@ async function verifyDirectory(expected: Directory, input = expected.path) {
 async function missing(path: string) {
   try { await lstat(path); return false }
   catch (error) { if (isMissing(error)) return true; throw error }
+}
+
+function contains(root: string, path: string) {
+  const child = relative(root, path)
+  return child !== '..' && !child.startsWith('..' + sep) && !isAbsolute(child)
 }
 
 async function versionAt(path: string, name: string, links = 1n): Promise<FileVersion> {
@@ -136,7 +141,7 @@ function fileSummary(file: FileVersion) {
   return {name: file.name, bytes: Number(file.size), sha256: file.sha256}
 }
 
-async function moveFile(plan: Preview, file: FileVersion, stage: Directory, destination: Directory, authorize: () => void): Promise<ArchiveEntry> {
+async function moveFile(plan: Preview, job: Directory, file: FileVersion, stage: Directory, destination: Directory, authorize: () => void): Promise<ArchiveEntry> {
   const original = join(plan.source.path, file.name)
   const temporary = join(stage.path, file.name)
   const target = join(destination.path, file.name)
@@ -145,7 +150,7 @@ async function moveFile(plan: Preview, file: FileVersion, stage: Directory, dest
   let published = false
   try {
     await verifyDirectory(plan.source, plan.context.cwd)
-    await verifyDirectory(plan.job, plan.context.jobDir)
+    await verifyDirectory(job, plan.context.jobDir)
     await verifyDirectory(stage)
     await verifyDirectory(destination)
     verifyVersion(file, await versionAt(original, file.name))
@@ -182,12 +187,12 @@ async function moveFile(plan: Preview, file: FileVersion, stage: Directory, dest
   }
 }
 
-async function archiveParent(plan: Pick<Preview, 'source' | 'job'>, create: boolean) {
-  const parent = join(plan.job.path, archiveArea)
+async function archiveParent(jobPath: string, source: Directory, create: boolean) {
+  const parent = join(jobPath, archiveArea)
   if (create) await mkdir(parent, {mode: 0o700}).catch(error => { if (error.code !== 'EEXIST') throw error })
   if (create || !(await missing(parent))) {
     const dir = await directory(parent)
-    if (dir.path !== parent || dir.device !== plan.source.device) {
+    if (dir.path !== parent || dir.device !== source.device) {
       throw new Error('归档要求源目录和任务归档目录处于同一文件系统')
     }
   }
@@ -196,10 +201,24 @@ async function archiveParent(plan: Pick<Preview, 'source' | 'job'>, create: bool
 
 async function executePlan(plan: Preview, confirmationId: string, authorize: () => void): Promise<ArchiveResult> {
   const batch = join(plan.job.path, archiveArea, plan.id)
+  let job: Directory
   try {
-    await verifyDirectory(plan.job, plan.context.jobDir)
+    if ('parent' in plan.job) {
+      const parentPath = dirname(plan.context.jobDir)
+      await verifyDirectory(plan.source, plan.context.cwd)
+      await verifyDirectory(plan.job.parent, parentPath)
+      authorize()
+      // A previously absent directory must be created by this confirmed operation.
+      await mkdir(plan.job.path, {mode: 0o700})
+      await verifyDirectory(plan.job.parent, parentPath)
+      job = await directory(plan.context.jobDir)
+      if (job.path !== plan.job.path || job.device !== plan.source.device) throw new Error('归档目标目录已改变，请重新预览')
+    } else {
+      job = plan.job
+      await verifyDirectory(job, plan.context.jobDir)
+    }
     authorize()
-    await archiveParent(plan, true)
+    await archiveParent(job.path, plan.source, true)
     // A durable, exclusive batch claim guards against redoing or overwriting a started operation.
     await mkdir(batch, {mode: 0o700})
   } catch (error) {
@@ -231,7 +250,7 @@ async function executePlan(plan: Preview, confirmationId: string, authorize: () 
     }
     checkingFile = undefined
     for (const file of plan.files) {
-      const result = await moveFile(plan, file, stageDirectory, destinationDirectory, authorize)
+      const result = await moveFile(plan, job, file, stageDirectory, destinationDirectory, authorize)
       entries.push(result)
       if (result.status !== 'archived') break
     }
@@ -271,13 +290,15 @@ export class SessionArchive {
         throw new Error('逐项指定不重复的可见顶层文件名')
       }
       const source = await directory(context.cwd)
-      const job = await directory(context.jobDir)
       const workspace = await realpath(context.workspaceRoot)
-      const pathFromWorkspace = relative(workspace, source.path)
-      if (!pathFromWorkspace || (pathFromWorkspace !== '..' && !pathFromWorkspace.startsWith('..' + sep) && !isAbsolute(pathFromWorkspace))) {
-        throw new Error('请在已选的项目外目录归档文件')
-      }
-      if (job.device !== source.device) throw new Error('归档要求源目录和任务归档目录处于同一文件系统')
+      if (contains(workspace, source.path)) throw new Error('请在已选的项目外目录归档文件')
+      const job = await directory(context.jobDir).catch(async error => {
+        if (!isMissing(error)) throw error
+        const parent = await directory(dirname(context.jobDir))
+        return {path: join(parent.path, basename(context.jobDir)), parent}
+      })
+      if (job.path === workspace || !contains(workspace, job.path)) throw new Error('归档目标不在当前任务工作区内')
+      if (('parent' in job ? job.parent.device : job.device) !== source.device) throw new Error('归档要求源目录和任务归档目录处于同一文件系统')
       const entries = new Set(await readdir(source.path))
       const files: FileVersion[] = []
       for (const name of names) {
@@ -287,7 +308,7 @@ export class SessionArchive {
       await verifyDirectory(source, context.cwd)
       const id = randomBytes(12).toString('hex')
       const command = '确认归档 ' + id
-      const parent = await archiveParent({job, source}, false)
+      const parent = await archiveParent(job.path, source, false)
       if (!(await missing(join(parent, id)))) throw new Error('预览目标已经存在，请重新预览')
       this.plan = {id, context, floor: floor(), command, source, job, files}
       return {status: 'awaiting_confirmation', preview_id: id, jid: context.jid, source: source.path,

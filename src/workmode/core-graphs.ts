@@ -68,7 +68,11 @@ export class CoreWorkGraphs implements WorkGraphs {
     const existing: string[] = []
     const pending: Array<{ jid: string; plan: WorkGraph; revision: number }> = []
     const entries = Object.entries(this.legacy.snapshot().graphs).filter(([jid]) => !selectedJob || jid === selectedJob)
-    if (selectedJob && !entries.length) throw new Error('旧账本找不到任务图：' + selectedJob)
+    if (selectedJob && !entries.length) {
+      if (!checkOnly) throw new Error('旧账本找不到任务图：' + selectedJob)
+      if ((await this.read(selectedJob)).orchestration) existing.push(selectedJob)
+      return { imported, existing, pending: [], tasks: [], missingLegacy: [selectedJob] }
+    }
     const tasks: Array<{ jid: string; nodes: number; attempts: number }> = []
     for (const [jid, plan] of entries) {
       const nodes = Object.values(plan.nodes)

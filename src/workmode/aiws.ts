@@ -11,16 +11,19 @@ import { callStdioTool } from './bridge.ts'
 
 const exec = promisify(execFile)
 const envelope = z.object({ok:z.boolean(),result:z.unknown().optional(),error:z.object({message:z.string(),code:z.string().optional()}).optional()})
-const opened = z.object({ status:z.literal('opened'), project_id:z.string(),
-  project_sources:z.object({items:z.array(z.object({name:z.string(),kind:z.string()}))}).optional(),
-  work:z.object({job_id:z.string(),title:z.string(),work_context:z.object({project_brief:z.object({project:z.object({path:z.string()})})}),
-  directories:z.array(z.object({project_id:z.string(),work:z.string()}))}) })
-const resumed = z.object({
-  job_id: z.string(),
+const taskIdentity = z.object({job_id:z.string().min(1)})
+const projectId = z.string().min(1)
+const taskDetails = taskIdentity.extend({
   title: z.string(),
-  scope: z.object({ project_ids: z.array(z.string()).min(1) }),
-  directories: z.array(z.object({ project_id: z.string(), work: z.string() })),
-  work_context: z.object({ project_brief: z.object({ project: z.object({path:z.string()}) }).nullish() }).optional(),
+  scope: z.object({project_ids:z.array(projectId).min(1)}),
+  directories: z.array(z.object({project_id:projectId, work:z.string().min(1)})),
+  work_context: z.unknown().optional(),
+})
+const projectBrief = z.object({project_brief:z.object({project:z.object({path:z.string().min(1)})})})
+const opened = z.object({
+  status:z.literal('opened'), project_id:projectId, work:taskIdentity.passthrough(),
+  session_binding:z.object({session_id:z.string(), jid:z.string(), state:z.string()}).optional(),
+  project_sources:z.object({items:z.array(z.object({name:z.string(),kind:z.string()}))}).optional(),
 })
 const choices = z.object({
   status:z.literal('candidates'),
@@ -56,6 +59,13 @@ export async function workPath(root:string, item:string, createDirs=false) {
     if ((await lstat(at)).isSymbolicLink()) throw new Error('任务文件路径含符号链接')
   }
   return at
+}
+
+/** Core allocates the task record before its local material directory is needed. */
+export async function ensureJobDirectory(jobDir: string) {
+  const directory = await workPath(dirname(jobDir), basename(jobDir), true)
+  if (!(await lstat(directory)).isDirectory()) throw new Error('任务工作目录不是目录')
+  return directory
 }
 function packagedScript() {
   const here=dirname(fileURLToPath(import.meta.url))
@@ -140,14 +150,54 @@ export class StandardWorkspace {
     const unresolved=choices.safeParse(response)
     if (unresolved.success) return unresolved.data
     const parsed=opened.safeParse(response)
-    if (!parsed.success) throw new Error('AI Workspace 返回了无法识别的接单结果：'+JSON.stringify(response).slice(0,1500))
-    const {project_id:projectId,work}=parsed.data
-    const dir=work.directories.find(d=>d.project_id===projectId)
-    if(!dir) throw new Error('AI Workspace 未返回该项目的工作目录')
-    const jobDir=await workPath(this.root,dir.work,true)
-    const projectDir=await workPath(this.root,work.work_context.project_brief.project.path)
-    const sources=(parsed.data.project_sources?.items || []).filter(item=>item.kind==='file').map(item=>'资料/'+item.name)
-    return {jid:work.job_id,title:work.title,jobDir,projectId,projectDir,sources}
+    if (!parsed.success) {
+      const fields = parsed.error.issues.map(issue => issue.path.join('.') || 'status').join('、')
+      throw new Error('接单回包缺少有效字段（'+fields+'），请核对原会话绑定')
+    }
+    const {project_id,work,session_binding,project_sources} = parsed.data
+    if (r.jid && work.job_id !== r.jid) throw new Error('Core 返回的任务号与请求不一致')
+    if (session_binding && (session_binding.session_id !== r.sessionId || session_binding.jid !== work.job_id ||
+        !['kept','bound','switched'].includes(session_binding.state))) {
+      throw new Error('Core 返回的任务与当前主会话绑定不一致')
+    }
+    const bound = await this.boundTask(work, project_id)
+    const sources = (project_sources?.items ?? []).filter(item => item.kind === 'file').map(item => '资料/'+item.name)
+    return {...bound, sources}
+  }
+
+  /** Core may omit context, directories, or even title and scope from a budgeted brief. */
+  private async boundTask(response:unknown, selected?:string):Promise<BoundWork> {
+    const {job_id:jid} = taskIdentity.parse(response)
+    const abbreviated = taskDetails.safeParse(response)
+    let task
+    if (abbreviated.success && (!selected || abbreviated.data.directories.some(dir => dir.project_id === selected))) {
+      task = abbreviated.data
+    } else {
+      // resolve_job by exact ID returns the canonical directory list even when resume_job(full) does not.
+      const resolved = z.object({match:z.literal('unique'), task:taskDetails}).parse(await this.call('resolve_job',{jid}))
+      if (resolved.task.job_id !== jid) throw new Error('Core 返回的任务号与会话绑定不一致')
+      task = resolved.task
+    }
+    const scope = task.scope.project_ids
+    const pid = selected ?? (scope.length === 1 ? scope[0] : undefined)
+    if (!pid) throw new Error('该任务涉及多个项目，请在主会话选定本次工作的项目')
+    const directory = task.directories.find(entry => entry.project_id === pid)
+    if (!scope.includes(pid) || !directory) throw new Error('任务不属于所选项目或缺少对应工作目录')
+    const context = scope.length === 1 ? projectBrief.safeParse(task.work_context) : undefined
+    const projectPath = context?.success ? context.data.project_brief.project.path :
+      z.object({project_id:z.literal(pid), path:z.string().min(1)}).parse(await this.call('get_project',{project_id:pid})).path
+    const projectDir = await workPath(this.root,projectPath)
+    // Empty jobs legitimately have no material directory until the first file operation.
+    const parent = await workPath(this.root,dirname(directory.work))
+    const name = basename(directory.work)
+    if (parent !== join(projectDir,'工作') || !name || name === '.' || name === '..') throw new Error('任务工作目录与所选项目不一致')
+    const jobDir = join(parent,name)
+    const info = await lstat(jobDir).catch((error:NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    })
+    if (info && !info.isDirectory()) throw new Error('当前任务的工作目录必须是普通目录')
+    return {jid, title:task.title, jobDir, projectId:pid, projectDir}
   }
   /**
    * Restore only the task that AI Workspace has durably bound to this exact
@@ -155,24 +205,9 @@ export class StandardWorkspace {
    * must never borrow another conversation's graph.
    */
   async resumeSession(sessionId: string, hint?: { jid: string; projectId: string }): Promise<BoundWork | undefined> {
+    let binding: unknown
     try {
-      const binding = await this.call('resume_session', { session_id: sessionId })
-      let parsed = resumed.safeParse(binding)
-      if (!parsed.success) {
-        const identity = z.object({job_id:z.string()}).safeParse(binding)
-        if (identity.success) parsed = resumed.safeParse(await this.call('resume_job',{jid:identity.data.job_id,detail:'full'}))
-      }
-      if (!parsed.success) throw new Error('AI Workspace 返回的会话绑定缺少任务范围或工作目录')
-      const { job_id: jid, title, scope, directories } = parsed.data
-      const projectId = hint?.jid === jid && scope.project_ids.includes(hint.projectId) ? hint.projectId
-        : scope.project_ids.length === 1 ? scope.project_ids[0] : undefined
-      if (!projectId) throw new Error('该任务涉及多个项目，请在主会话选定本次工作的项目')
-      const directory = directories.find(item => item.project_id === projectId)
-      if (!directory) throw new Error('AI Workspace 当前项目缺少工作目录')
-      const contextPath = scope.project_ids.length === 1 ? parsed.data.work_context?.project_brief?.project.path : undefined
-      const projectPath = contextPath ?? z.object({path:z.string()}).parse(await this.call('get_project',{project_id:projectId})).path
-      return { jid, title, projectId, jobDir: await workPath(this.root, directory.work),
-        projectDir: projectPath ? await workPath(this.root, projectPath) : undefined }
+      binding = await this.call('resume_session', { session_id: sessionId })
     } catch (error) {
       // An unbound session is a normal empty state.  Do not turn a missing
       // durable binding into a global or most-recent-task fallback.
@@ -181,6 +216,8 @@ export class StandardWorkspace {
         || /(?:session (?:is )?not bound|unknown session)/i.test(error.message))) return undefined
       throw error
     }
+    const {job_id:jid} = taskIdentity.parse(binding)
+    return this.boundTask(binding,hint?.jid === jid ? hint.projectId : undefined)
   }
   async inputPath(job:BoundWork,ref:string) {
     if (ref.startsWith('资料/') && job.projectDir) return workPath(job.projectDir,ref)

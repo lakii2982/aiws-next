@@ -21,9 +21,12 @@ release() {
 }
 
 release stage
+release verify-plugin
 ```
 
 保存 `stage` 输出的 `plugin` 绝对路径为 `staged_plugin`。发布包以内容摘要存放在目标配置下，Core 以提交号存放在启动器的发布目录。暂存只为该插件安装生产依赖，并验证包内迁移命令可运行。
+
+`verify-plugin` 使用已暂存的 Core 和插件，在全新临时目录中以虚构项目触发 Core 的 16 KiB 简报压缩。它检查首次接单、同一会话重试得到同一任务、重开后恢复绑定、没有旧图时的读取结果，以及任务记录和绑定的字节内容。该命令可以在 Core 指针切换前运行。`activate-plugin` 会再次运行这项验收，验收失败时保留现有插件链接。
 
 ## 切换与读回
 
@@ -38,12 +41,13 @@ migrate() {
 }
 
 migrate --check
-migrate --apply
-migrate --check
-release activate-plugin
 ```
 
-`--check` 输出待迁移任务、已经存在于 Core 的任务、节点数和执行尝试数。`--apply` 按 Core 的任务修订号写入，并逐项比对完整图的读回结果。旧账本留在 `.workspace/local-work/graphs.json`，已写入 Core 的任务可以安全重试。遇到他人活跃的租约，应等该任务的持有人结束操作。已有授权令牌也可通过仅当前用户可读的 JSON 文件传入 `--lease-file`，文件内容为任务编号到令牌的映射。
+`--check` 输出待迁移任务、已经存在于 Core 的任务、节点数和执行尝试数。`pending` 有任务时，执行 `migrate --apply` 再运行 `migrate --check`。`missingLegacy` 显示 Core 中存在但没有旧图的任务，可直接执行 `release activate-plugin`。`--apply` 按 Core 的任务修订号写入，并逐项比对完整图的读回结果。旧账本留在 `.workspace/local-work/graphs.json`，已写入 Core 的任务可以安全重试。遇到他人活跃的租约，应等该任务的持有人结束操作。已有授权令牌也可通过仅当前用户可读的 JSON 文件传入 `--lease-file`，文件内容为任务编号到令牌的映射。
+
+```sh
+release activate-plugin
+```
 
 用稳定启动器确认选择的任务、节点、尝试和修订号，再在 DSH 验收该任务会话。插件切换只修改 `aiws-next` 的安装链接和依赖记录。已经运行的 DSH 进程可能仍持有旧模块，在桌面端当前会话安全结束后，按正常流程重新加载运行环境。发布脚本不关闭 DSH 或 Agent Bridge 进程。
 

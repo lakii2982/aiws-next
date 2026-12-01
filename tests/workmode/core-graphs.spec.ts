@@ -68,4 +68,14 @@ describe('AI Workspace authoritative work plan', () => {
     await expect(store.migrateLegacy({ jid:'JOB-0002' })).rejects.toThrow('任务还有在途执行')
     expect(h.getRevision()).toBe(1)
   })
+
+  it('reports explicitly when a known Core task has no legacy graph', async () => {
+    const h = setup()
+    const store = new CoreWorkGraphs(h.core, h.file)
+    expect(await store.migrateLegacy({ checkOnly:true, jid:'JOB-0002' })).toEqual({
+      imported:[], existing:[], pending:[], tasks:[], missingLegacy:['JOB-0002'],
+    })
+    await expect(store.migrateLegacy({ jid:'JOB-0002' })).rejects.toThrow('旧账本找不到任务图')
+    expect(h.getRevision()).toBe(1)
+  })
 })

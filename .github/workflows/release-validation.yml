@@ -61,6 +61,8 @@ jobs:
           } | tee ci-results/environment.log
       - name: Type check, all tests, and build
         run: pnpm check 2>&1 | tee ci-results/check.log
+      - name: Verify Desktop plug-in activation checks
+        run: python3 -B -m unittest discover -s ops -p test_local_release.py 2>&1 | tee ci-results/desktop-release.log
       - name: Enterprise operations tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |

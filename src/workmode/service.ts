@@ -86,6 +86,8 @@ export interface PendingWorkIntake {
     tasks?: { job_id: string; title: string; project_ids?: string[] }[]
     closed_tasks?: { job_id: string; title: string; project_ids?: string[] }[]
     has_more_projects?: boolean
+    /** Older ledgers may not have a Core binding snapshot. Validate before trusting it. */
+    session_binding?: unknown
   }
 }
 export interface StartClaim { node: WorkNode; repeated: boolean }
@@ -137,6 +139,7 @@ export class WorkGraphService {
     this.mutate(ledger => {
       const sessions = ledger.sessions ?? (ledger.sessions = {})
       sessions[sessionId] = {jid, projectId, messageId}
+      if (ledger.intake) delete ledger.intake[sessionId]
     })
   }
   preferredProject(sessionId: string) { return this.ledger().sessions?.[sessionId] }

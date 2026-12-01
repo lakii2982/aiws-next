@@ -20,14 +20,14 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
-async function fixture() {
+async function fixture(createJob = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'work-archive-')))
   roots.push(root)
   const workspaceRoot = join(root, 'workspace')
   const jobDir = join(workspaceRoot, 'job')
   const cwd = join(root, 'selected')
   const jid = 'JOB-TEST'
-  await fs.mkdir(jobDir, {recursive: true})
+  await fs.mkdir(createJob ? jobDir : workspaceRoot, {recursive: true})
   await fs.mkdir(cwd)
   return {jid, cwd, jobDir, workspaceRoot}
 }
@@ -38,7 +38,7 @@ function message(id: string, text: string, source: object = commandFromRpc) {
 }
 
 it('admits only later DSH owner confirmations in the bound main session and reads back the moved result', async () => {
-  const context = await fixture()
+  const context = await fixture(false)
   const root = join(context.cwd, 'result.txt')
   const content = 'selected file content'
   await fs.writeFile(root, content)
@@ -63,7 +63,7 @@ it('admits only later DSH owner confirmations in the bound main session and read
   const request = {jid: context.jid, preview_id: preview.preview_id}
   expect(preview).toMatchObject({status: 'awaiting_confirmation', source: context.cwd,
     files: [{name: 'result.txt', bytes: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex')}]})
-  await expect(fs.lstat(join(context.jobDir, '本机文件归档'))).rejects.toMatchObject({code: 'ENOENT'})
+  await expect(fs.lstat(context.jobDir)).rejects.toMatchObject({code: 'ENOENT'})
   const refusals = [
     message('continue', '继续'),
     message('relay', preview.confirmation, {kind: 'aiws-next', form: 'relay'}),
@@ -86,6 +86,7 @@ it('admits only later DSH owner confirmations in the bound main session and read
     .resolves.toMatchObject({status: 'needs_preview'})
   await expect(archiveTool.execute({...request, jid: 'JOB-UNBOUND'}, execution)).rejects.toThrow('当前工作主控会话')
   expect(archiveTool.schema.safeParse({...request, confirmation: preview.confirmation}).success).toBe(false)
+  await expect(fs.lstat(context.jobDir)).rejects.toMatchObject({code: 'ENOENT'})
   const result = await archiveTool.execute(request, execution) as Awaited<Extract<ReturnType<SessionArchive['execute']>, Promise<unknown>>>
   const target = join(preview.destination, 'result.txt')
   expect(result).toMatchObject({status: 'archived', confirmation_message_id: 'confirmed', receipt_verified: true,
@@ -97,6 +98,24 @@ it('admits only later DSH owner confirmations in the bound main session and read
   events.push(message('afterwards', '下一步'))
   await expect(archiveTool.execute(request, execution)).resolves.toEqual(result)
   await mode.recoverController(agent)
+})
+
+it.each(['directory', 'symlink', 'replaced parent'])('refuses a %s inserted at a previously absent target after preview', async change => {
+  const context = await fixture(false)
+  const file = join(context.cwd, 'a')
+  await fs.writeFile(file, 'original')
+  const archive = new SessionArchive()
+  const preview = await archive.preview(context, ['a'], () => 0)
+  await expect(fs.lstat(context.jobDir)).rejects.toMatchObject({code: 'ENOENT'})
+  if (change === 'directory') await fs.mkdir(context.jobDir)
+  else if (change === 'symlink') await fs.symlink(context.cwd, context.jobDir)
+  else {
+    await fs.rename(context.workspaceRoot, context.workspaceRoot + '-original')
+    await fs.mkdir(context.workspaceRoot)
+  }
+  expect(await archive.execute(context, preview.preview_id, () => 'confirmed')).toMatchObject({status: 'failed', receipt_verified: false})
+  await expect(fs.lstat(join(context.jobDir, '本机文件归档'))).rejects.toMatchObject({code: 'ENOENT'})
+  expect(await fs.readFile(file, 'utf8')).toBe('original')
 })
 
 it('rejects changed versions across the entire batch before moving any file', async () => {

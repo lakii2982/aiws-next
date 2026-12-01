@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, lstat, open, readdir, unlink, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
-import { workPath } from './aiws.ts'
+import { ensureJobDirectory, workPath } from './aiws.ts'
 
 /** Register an immutable inventory of the selected directory's visible top-level files. */
 export async function captureCurrentSessionInventory(jobDir: string, cwd: string) {
@@ -21,7 +21,7 @@ export async function captureCurrentSessionInventory(jobDir: string, cwd: string
   const bytes=Buffer.from(JSON.stringify({directory_name:basename(cwd),files,omitted,exclusions:['隐藏项','目录','符号链接']},null,2)+'\n')
   const sha256=createHash('sha256').update(bytes).digest('hex')
   const name='当前目录盘点-'+sha256.slice(0,16)+'.json'
-  const dir=await workPath(jobDir,'过程材料',true)
+  const dir=await workPath(await ensureJobDirectory(jobDir),'过程材料',true)
   const destination=join(dir,name), temp=join(dir,'.inventory-'+randomUUID())
   await writeFile(temp,bytes,{flag:'wx',mode:0o600})
   let reused=false

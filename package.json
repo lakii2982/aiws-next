@@ -2,7 +2,7 @@
   "name": "aiws-next",
   "author": "DeepSeek Harness Team <team@dsh.dev>",
   "license": "MIT",
-  "version": "0.2.0-local.7",
+  "version": "0.2.0-local.8",
   "private": true,
   "description": "A local DSH work controller for everyday AI Workspace tasks and mixed native and Agent Bridge execution.",
   "type": "module",

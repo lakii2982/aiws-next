@@ -292,6 +292,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `src/workmode/plugin.ts`, `host.ts`, `tool.ts` | Opt-in DSH session permissions, work-controller tools and native child lifecycle |
 | `src/workmode/aiws.ts`, `bridge.ts`, `worker-tools.ts`, `session-inventory.ts`, `session-archive.ts`, `core-graphs.ts`, `flow-remote.ts`, `migration-cli.ts` | Standard Workspace receipts, real local Agent Bridge runs and attempt-scoped native file access |
+| `src/workmode/release-verification.ts` | Exercises the packaged intake adapter with the selected Core and a temporary workspace whose task context exceeds the brief response budget |
 | `src/workmode/service.ts`, `store.ts`, `coordinator.ts`, `panel.ts` | Durable graph transitions, dispatch and collection of file versions, review and loopback task graph |
 | `src/index.ts` | Reads machine settings, starts the Runtime or Manager, and restarts when an account or desktop workspace mode changes |
 | `src/feishu-permission.ts` | Maps verified bot identities and missing application scopes to regional Feishu permission pages. |

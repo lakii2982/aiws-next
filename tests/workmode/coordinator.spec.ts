@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -57,6 +57,23 @@ describe('WorkCoordinator terminal reconciliation', () => {
         nodes:[{id:'draft',title:'准备初稿',source:'dsh',plannedAgent:'DSH'}]})
       expect(await load()).toMatchObject({jid:'J-2',version:1,nodes:[{id:'draft',label:'待开始'}]})
     } finally { h.coordinator.close() }
+  })
+
+  it('creates the task directory on the first dispatch and reuses the running attempt', async () => {
+    const h = setup('dsh', false)
+    rmSync(h.jobDir, {recursive: true})
+    expect(existsSync(h.jobDir)).toBe(false)
+    const start = vi.fn<NativeAdapter['start']>(async ({cwd}) => {
+      expect(existsSync(join(cwd, 'inputs'))).toBe(true)
+      expect(existsSync(join(cwd, 'outputs'))).toBe(true)
+      expect(JSON.parse(readFileSync(join(cwd, 'inputs.json'), 'utf8'))).toEqual([])
+      return {id: 'run-1', protocol: 'DSH'}
+    })
+    const native: NativeAdapter = {start, inspect: async () => ({status: 'running', result: ''}), cancel: async () => {}}
+    await expect(h.coordinator.dispatch(h.job, 'draft', '起草', native)).resolves.toMatchObject({id: 'run-1'})
+    await expect(h.coordinator.dispatch(h.job, 'draft', '重复请求', native)).resolves.toMatchObject({id: 'run-1', repeated: true})
+    expect(start).toHaveBeenCalledOnce()
+    expect(h.service.graph(h.job.jid).nodes.draft).toMatchObject({status: 'running', attempt: 1, run: {id: 'run-1'}})
   })
 
   it('retains a readable but unaccepted candidate when a worker ends failed', async () => {

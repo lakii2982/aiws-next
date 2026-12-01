@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { copyFile, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
-import { StandardWorkspace, workPath, type BoundWork } from './aiws.ts'
+import { ensureJobDirectory, StandardWorkspace, workPath, type BoundWork } from './aiws.ts'
 import { LocalAgentBridge } from './bridge.ts'
 import { WorkPanel, type PanelSnapshot } from './panel.ts'
 import { BRIDGE_PROTOCOL_PENDING, type ArtifactReference, type WorkGraph, type WorkNode, type WorkGraphs } from './service.ts'
@@ -62,7 +62,7 @@ export class WorkCoordinator {
     let cwd: string
     try {
       await this.workspace.beginExecution(job)
-      cwd=await workPath(job.jobDir,rel,true)
+      cwd=await workPath(await ensureJobDirectory(job.jobDir),rel,true)
       const inputDir=await workPath(job.jobDir,rel+'/inputs',true)
       await workPath(job.jobDir,rel+'/outputs',true)
       const manifest=[]
