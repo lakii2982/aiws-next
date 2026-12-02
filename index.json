@@ -1,0 +1,33 @@
+{
+  "format": 1,
+  "title": "AI Workspace NEXT Plugin Market",
+  "description": "Published AI Workspace NEXT plugin releases.",
+  "metadata": {},
+  "plugins": [
+    {
+      "name": "aiws-next",
+      "title": "AI Workspace NEXT",
+      "author": "AI Workspace NEXT contributors",
+      "homepage": "https://github.com/lakii2982/aiws-next",
+      "repository": {
+        "url": "https://github.com/lakii2982/aiws-next"
+      },
+      "metadata": {},
+      "versions": [
+        {
+          "version": "0.3.0-rc.14",
+          "publishTimestamp": 1796196693,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lakii2982/aiws-next",
+            "commit": "afdc6e80c4f7a0222aec87513bfaab3d8739924e"
+          },
+          "engines": {
+            "node": "^22.19.0 || >=24.0.0",
+            "dsh": "^0.2.3-alpha.2"
+          }
+        }
+      ]
+    }
+  ]
+}
