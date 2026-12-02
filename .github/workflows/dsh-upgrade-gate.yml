@@ -38,5 +38,4 @@ jobs:
         run: |
           node scripts/verify-dsh-upgrade.mjs \
             --from "$FROM_COMMIT" \
-            --to "$TO_COMMIT" \
-            --profile-dir "$RUNNER_TEMP/dsh-upgrade-profile"
+            --to "$TO_COMMIT"
