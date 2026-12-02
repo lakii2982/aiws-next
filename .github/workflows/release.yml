@@ -3,29 +3,36 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to resume
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref_name }}
-  cancel-in-progress: false
+  group: publish-market-release
+  queue: max
 
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
       - uses: actions/setup-node@v4
         with:
           node-version: 24.18.1
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
       - name: Verify tag and committed bundle
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
           version="$(node -p "require('./package.json').version")"
           test "$TAG" = "v$version"
@@ -44,7 +51,6 @@ jobs:
       - name: Create draft or verify immutable release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             mkdir release-verify
@@ -59,11 +65,10 @@ jobs:
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
           latest="$(node scripts/release-index.mjs should-latest --tag "$TAG" --releases releases.json)"
-          release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)"
+          release_id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
           prerelease=false
           case "$TAG" in *-*) prerelease=true ;; esac
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -F prerelease="$prerelease" -f make_latest="$latest" >/dev/null
@@ -71,7 +76,6 @@ jobs:
           printf 'published_at=%s\n' "$published_at" >> "$GITHUB_OUTPUT"
       - name: Update market index after publication
         env:
-          TAG: ${{ github.ref_name }}
           PUBLISHED_AT: ${{ steps.publish.outputs.published_at }}
         run: |
           commit="$(git rev-parse "$TAG^{commit}")"
