@@ -14,6 +14,9 @@ jobs:
       contents: read
       pull-requests: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Verify the tagged commit can be traced to a merged pull request
         env:
           GH_TOKEN: ${{ github.token }}
@@ -29,3 +32,25 @@ jobs:
           done
           echo "::error::No merged pull request produced $GITHUB_SHA on main."
           exit 1
+      - name: Identify an unpublished version on main
+        id: version
+        run: |
+          tag="v$(node -p "require('./package.json').version")"
+          if ! git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.version.outputs.tag
+        with:
+          node-version: 24.18.1
+      - uses: pnpm/action-setup@v4
+        if: steps.version.outputs.tag
+      - name: Verify the exact candidate before allowing its version tag
+        if: steps.version.outputs.tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pnpm install --frozen-lockfile
+          baseline="$(bash scripts/upgrade-baseline.sh "$TAG")"
+          node scripts/verify-dsh-upgrade.mjs --from "$baseline" --to "$GITHUB_SHA"

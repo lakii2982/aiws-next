@@ -60,13 +60,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
-          gh api "repos/$GITHUB_REPOSITORY/contents/index.json?ref=market" --jq .content | tr -d '\n' | base64 --decode > market.json
-          node scripts/release-preflight.mjs --tag "$TAG" --releases releases.json --market market.json > baseline.json
-          baseline_tag="$(node -p "require('./baseline.json').tag")"
-          baseline_commit="$(node -p "require('./baseline.json').commit")"
-          test "$baseline_commit" = "$(git rev-parse "$baseline_tag^{commit}")"
-          printf 'commit=%s\n' "$baseline_commit" >> "$GITHUB_OUTPUT"
+          commit="$(bash scripts/upgrade-baseline.sh "$TAG")"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
 
   dsh-upgrade:
     needs: validate
