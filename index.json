@@ -15,6 +15,19 @@
       "metadata": {},
       "versions": [
         {
+          "version": "0.3.1",
+          "publishTimestamp": 1796197886,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lakii2982/aiws-next",
+            "commit": "f3e2c57ec0feb7aa402cb88e46cae9ed62d85c7e"
+          },
+          "engines": {
+            "node": "^22.19.0 || >=24.0.0",
+            "dsh": "^0.2.3-alpha.2"
+          }
+        },
+        {
           "version": "0.3.0",
           "publishTimestamp": 1796197230,
           "source": {
