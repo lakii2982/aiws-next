@@ -33,7 +33,8 @@ it('does not delegate after a same-version isolation probe failed', async () => 
       step: { id: 'write', title: 'write', instructions: 'write', executor: { kind: 'bridge', agentId: 'opencode' }, materials: [], dependencies: [], outputs: [] },
       materials: [], artifacts: [], reviewArtifacts: [], outputLocation: join(scratch, 'outputs'),
     }, { cwd: scratch, inputs: [], prompt: 'write' })
-    expect(observation).toEqual({ state: 'not-started', reason: settings.checks.opencode!.message })
+    const reason = process.platform === 'darwin' ? settings.checks.opencode!.message : expect.stringContaining('当前系统无法隔离')
+    expect(observation).toEqual({ state: 'not-started', reason })
     expect(discovery).toHaveBeenCalledOnce()
   } finally {
     await rm(scratch, { recursive: true, force: true })

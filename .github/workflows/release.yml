@@ -27,7 +27,8 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          test "$TAG" = "v$(node --input-type=module -e \"import p from './package.json' with { type: 'json' }; process.stdout.write(p.version)\")"
+          version="$(node -p "require('./package.json').version")"
+          test "$TAG" = "v$version"
           pnpm typecheck
           pnpm test
           node --test scripts/release-index.test.mjs
