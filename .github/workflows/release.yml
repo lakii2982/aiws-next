@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.1
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - name: Verify tag and committed bundle
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$TAG" = "v$(node --input-type=module -e \"import p from './package.json' with { type: 'json' }; process.stdout.write(p.version)\")"
+          pnpm typecheck
+          pnpm test
+          node --test scripts/release-index.test.mjs
+          pnpm build
+          git diff --exit-code -- lib
+          test -z "$(git ls-files --others --exclude-standard -- lib)"
+      - name: Pack immutable release assets
+        run: |
+          mkdir release-assets
+          pnpm pack --pack-destination release-assets
+          mv release-assets/*.tgz release-assets/aiws-next.tgz
+          (cd release-assets && sha256sum aiws-next.tgz > SHA256SUMS)
+      - name: Create draft or verify immutable release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            mkdir release-verify
+            gh release download "$TAG" --pattern aiws-next.tgz --pattern SHA256SUMS --dir release-verify
+            (cd release-verify && sha256sum --strict --check SHA256SUMS)
+            cmp --silent release-assets/aiws-next.tgz release-verify/aiws-next.tgz
+            cmp --silent release-assets/SHA256SUMS release-verify/SHA256SUMS
+          else
+            gh release create "$TAG" release-assets/aiws-next.tgz release-assets/SHA256SUMS --draft --title "$TAG"
+          fi
+      - name: Publish without regressing latest
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          latest="$(node scripts/release-index.mjs should-latest --tag "$TAG" --releases releases.json)"
+          release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)"
+          prerelease=false
+          case "$TAG" in *-*) prerelease=true ;; esac
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -F prerelease="$prerelease" -f make_latest="$latest" >/dev/null
+          published_at="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq .published_at)"
+          printf 'published_at=%s\n' "$published_at" >> "$GITHUB_OUTPUT"
+      - name: Update market index after publication
+        env:
+          TAG: ${{ github.ref_name }}
+          PUBLISHED_AT: ${{ steps.publish.outputs.published_at }}
+        run: |
+          commit="$(git rev-parse "$TAG^{commit}")"
+          node scripts/release-index.mjs update --tag "$TAG" --commit "$commit" --published-at "$PUBLISHED_AT" --repository "$GITHUB_REPOSITORY"
