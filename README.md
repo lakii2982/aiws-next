@@ -6,13 +6,23 @@ AI Workspace NEXT 是 DeepSeek Harness（DSH）的独立办公插件。从当前
 
 1. 打开 DSH 的「插件」，在实验性插件中启用「自定义插件索引」（Custom plugin indexes）。
 2. 打开「发现」的索引源管理，添加下方地址，搜索 `aiws-next`。
-3. 选择兼容的版本，确认来源是本仓库，点击安装并按桌面提示重新加载。后续发布使用同一个索引地址。已安装本地测试包的用户也可从版本列表选择公开版。
+3. 首次安装时，选择兼容版本并点击「安装」。后续版本发布后，在同一索引点击「刷新」，再点击 AI Workspace NEXT 旁的「更新」，按 DSH 提示确认。
 
 ```text
 https://raw.githubusercontent.com/lakii2982/aiws-next/market/index.json
 ```
 
 索引的每个版本绑定完整 Git 提交，包含编译好的服务端、客户端和类型声明。发布者会在 GitHub Release 中同时提供固定名称的安装包和 SHA-256。日常安装建议使用稳定版；预发布版本可在版本列表中单独选择。[最新稳定版](https://github.com/lakii2982/aiws-next/releases/latest) · [全部版本](https://github.com/lakii2982/aiws-next/releases)
+
+### 已经使用本地测试包
+
+DSH 只允许市场直接更新来自同一 Git 仓库的安装。旧版 `file:` 安装即使显示「有新版本」，也需要先迁移一次来源。要保留现有桌面 profile 的插件配置，可从「发现」的目标版本详情复制完整 Git 提交，把下面的 `COMMIT` 换成该值，然后完全退出并重新打开 DSH。使用自定义 profile 时，将 `desktop` 换成实际名称。
+
+```sh
+dsh plugin --profile desktop add "aiws-next@git+https://github.com/lakii2982/aiws-next#COMMIT"
+```
+
+来源迁移完成后，后续升级可直接在「插件 → 发现」中完成。
 
 ## 连接工作区
 
