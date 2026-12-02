@@ -1,0 +1,66 @@
+name: Pull request policy
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, ready_for_review, synchronize]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  verify:
+    name: Issue linkage
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify closing Issue reference
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const query = `
+              query ClosingIssues($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    closingIssuesReferences(first: 100) {
+                      nodes {
+                        number
+                        title
+                        state
+                        repository { nameWithOwner }
+                      }
+                    }
+                  }
+                }
+              }
+            `
+            const variables = {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              number: context.payload.pull_request.number,
+            }
+            const currentRepository = `${context.repo.owner}/${context.repo.repo}`
+            let references = []
+
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              const response = await github.graphql(query, variables)
+              const pullRequest = response.repository?.pullRequest
+              if (pullRequest === null || pullRequest === undefined) {
+                core.setFailed('The pull request no longer exists in this repository.')
+                return
+              }
+              references = pullRequest.closingIssuesReferences.nodes.filter(issue =>
+                issue.repository?.nameWithOwner === currentRepository,
+              )
+              if (references.length > 0 || attempt === 2) break
+              await new Promise(resolve => setTimeout(resolve, 2_000))
+            }
+
+            if (references.length === 0) {
+              core.setFailed('Add a GitHub-recognized same-repository closing reference such as "Closes #123" to the pull request body.')
+              return
+            }
+
+            for (const issue of references) {
+              core.notice(`Linked Issue #${issue.number}: ${issue.title} (${issue.state}).`)
+            }

@@ -6,20 +6,24 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to resume
+        description: Existing version tag to resume from main
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: publish-market-release
   queue: max
 
 jobs:
-  publish:
+  validate:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      candidate_commit: ${{ steps.candidate.outputs.commit }}
+      baseline_commit: ${{ steps.baseline.outputs.commit }}
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -27,6 +31,15 @@ jobs:
         with:
           fetch-depth: 0
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - name: Reject an unmerged or manually bypassed candidate
+        id: candidate
+        run: |
+          test "$GITHUB_EVENT_NAME" != workflow_dispatch || test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_EVENT_NAME" != push || test "$GITHUB_REF" = "refs/tags/$TAG"
+          git fetch origin main
+          commit="$(git rev-parse "$TAG^{commit}")"
+          git merge-base --is-ancestor "$commit" origin/main
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.18.1
@@ -38,10 +51,44 @@ jobs:
           test "$TAG" = "v$version"
           pnpm typecheck
           pnpm test
-          node --test scripts/release-index.test.mjs
+          node --test scripts/release-index.test.mjs scripts/release-preflight.test.mjs
           pnpm build
           git diff --exit-code -- lib
           test -z "$(git ls-files --others --exclude-standard -- lib)"
+      - name: Select the published upgrade baseline
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit="$(bash scripts/upgrade-baseline.sh "$TAG")"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
+  dsh-upgrade:
+    needs: validate
+    uses: ./.github/workflows/dsh-upgrade-gate.yml
+    permissions:
+      contents: read
+    with:
+      from: ${{ needs.validate.outputs.baseline_commit }}
+      to: ${{ needs.validate.outputs.candidate_commit }}
+
+  publish:
+    needs: [validate, dsh-upgrade]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.validate.outputs.candidate_commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.1
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
       - name: Pack immutable release assets
         run: |
           mkdir release-assets

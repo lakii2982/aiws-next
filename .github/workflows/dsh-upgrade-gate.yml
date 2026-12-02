@@ -1,0 +1,49 @@
+name: DSH upgrade gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      from:
+        description: Immutable Git commit of a published stable market version
+        required: true
+        type: string
+      to:
+        description: Immutable Git commit of the candidate version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    name: DSH upgrade rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      FROM_COMMIT: ${{ inputs.from || '54313f6dec80c38efa46bc87e9544d9e20fa44ba' }}
+      TO_COMMIT: ${{ inputs.to || 'f3e2c57ec0feb7aa402cb88e46cae9ed62d85c7e' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.1
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - name: Check the historical rehearsal against the published baseline
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(git show "$TO_COMMIT:package.json" | jq -r .version)"
+          baseline="$(bash scripts/upgrade-baseline.sh "$tag")"
+          test "$baseline" = "$FROM_COMMIT"
+      - name: Upgrade through an isolated DSH profile
+        run: |
+          node scripts/verify-dsh-upgrade.mjs \
+            --from "$FROM_COMMIT" \
+            --to "$TO_COMMIT"
