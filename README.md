@@ -16,11 +16,13 @@ https://raw.githubusercontent.com/lakii2982/aiws-next/market/index.json
 
 ### 已经使用本地测试包
 
-DSH 只允许市场直接更新来自同一 Git 仓库的安装。旧版 `file:` 安装即使显示「有新版本」，也需要先迁移一次来源。要保留现有桌面 profile 的插件配置，可从「发现」的目标版本详情复制完整 Git 提交，把下面的 `COMMIT` 换成该值，然后完全退出并重新打开 DSH。使用自定义 profile 时，将 `desktop` 换成实际名称。
+DSH 只允许市场直接更新来自同一 Git 仓库的安装。旧版 `file:` 安装即使显示「有新版本」，也需要先迁移一次来源。要保留现有桌面 profile 的插件配置，可从「发现」的目标版本详情复制完整 Git 提交，把下面的 `COMMIT` 换成该值，执行命令。随后重新打开 DSH，在「已安装」中核对版本。使用自定义 profile 时，将 `desktop` 换成实际名称。
 
 ```sh
-dsh plugin --profile desktop add "aiws-next@git+https://github.com/lakii2982/aiws-next#COMMIT"
+dsh plugin --profile desktop add "git+https://github.com/lakii2982/aiws-next#COMMIT"
 ```
+
+如果 pnpm 返回成功而「已安装」仍显示旧版本，可备份 profile 的 `package.json`、`pnpm-lock.yaml` 和 `cordis.patch.yml`，然后用 `dsh plugin --profile desktop remove aiws-next` 移除旧依赖，重新执行上面的安装命令并重启 DSH。工作区文件存放在独立的 Core 工作区。
 
 来源迁移完成后，后续升级可直接在「插件 → 发现」中完成。
 
