@@ -1,0 +1,31 @@
+name: Release source provenance
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-source:
+    name: Release source
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Verify the tagged commit can be traced to a merged pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            prs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq '.[] | select(.base.repo.full_name == env.GITHUB_REPOSITORY and .base.ref == "main" and .merged_at != null and .merge_commit_sha == env.GITHUB_SHA) | .number')"
+            if [[ -n "$prs" ]]; then
+              echo "Release source $GITHUB_SHA was merged by PR #$prs"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::No merged pull request produced $GITHUB_SHA on main."
+          exit 1
