@@ -1,0 +1,29 @@
+- insert:
+    - id: aiws-next
+      name: aiws-next
+    - id: aiws-next-controller
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: aiws-next-work-controller
+        name: AI Workspace 工作主控
+        description: 交办、查看计划、跟进执行并领取本地成果。
+        order: 92
+        plugins:
+          - id: ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: office-tools
+            name: aiws-next
+            config:
+              role: controller
+    - id: aiws-next-step
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: aiws-next-work-step
+        name: AI Workspace 步骤执行者
+        description: 读取指派输入并提交单步成果或独立复核结论。
+        order: 93
+        plugins:
+          - id: office-tools
+            name: aiws-next
+            config:
+              role: worker

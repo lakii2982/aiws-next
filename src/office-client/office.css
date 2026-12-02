@@ -1,0 +1,159 @@
+.aiws-office {
+  --office-line: color-mix(in srgb, currentColor 16%, transparent);
+  --office-fill: color-mix(in srgb, currentColor 3.5%, transparent);
+  --office-muted: color-mix(in srgb, currentColor 70%, transparent);
+  --office-accent: light-dark(#3159a8, #99b6ff);
+  --office-success: light-dark(#166846, #86d5a8);
+  --office-attention: light-dark(#9a4825, #ffb28a);
+  box-sizing: border-box;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.aiws-office *, .aiws-office *::before, .aiws-office *::after { box-sizing: inherit; }
+.aiws-office-flow { height: 100%; overflow: auto; padding: 22px clamp(14px, 3.4vw, 38px) 32px; }
+.aiws-office-settings { padding: 20px 12px 28px; }
+.aiws-office h2, .aiws-office h3, .aiws-office p { margin: 0; }
+.aiws-office h2 { font-size: 19px; font-weight: 650; line-height: 1.4; }
+.aiws-office h3 { font-size: 14px; font-weight: 650; line-height: 1.4; }
+.aiws-office p + p { margin-block-start: 3px; }
+.aiws-office ul, .aiws-office ol, .aiws-office dl { margin-block: 0; }
+.aiws-office summary { cursor: pointer; font-weight: 600; }
+.aiws-office code { font-size: .92em; }
+.aiws-office > details {
+  margin-block-start: 13px;
+  padding: 10px 13px;
+  border: 1px solid var(--office-line);
+  border-radius: 8px;
+}
+.aiws-office-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
+.aiws-office-toolbar > div { min-width: 0; }
+.aiws-office-toolbar h2 + p, .aiws-office-toolbar h3 + p { margin-block-start: 4px; }
+.aiws-office-muted { color: var(--office-muted); }
+.aiws-office > .aiws-office-muted { margin-block-start: 12px; }
+.aiws-office-button {
+  border: 1px solid var(--office-line);
+  border-radius: 7px;
+  background: var(--office-fill);
+  color: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  font: inherit;
+  line-height: 1.35;
+  padding: 6px 10px;
+}
+.aiws-office-button:hover:not(:disabled) { background: color-mix(in srgb, currentColor 10%, transparent); }
+.aiws-office-button:disabled { cursor: default; opacity: .55; }
+.aiws-office :focus-visible { outline: 2px solid var(--office-accent); outline-offset: 2px; }
+.aiws-office .aiws-office-notice {
+  background: var(--office-fill);
+  border-inline-start: 2px solid var(--office-line);
+  margin-block: 12px;
+  padding: 8px 12px;
+}
+.aiws-office-task-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-block: 12px;
+  color: var(--office-muted);
+}
+.aiws-office-task-facts strong { color: inherit; }
+.aiws-office-graph-scroll {
+  border: 1px solid var(--office-line);
+  border-radius: 9px;
+  background: radial-gradient(var(--office-line) 1px, transparent 1px) 0 0 / 18px 18px;
+  max-height: min(430px, 52vh);
+  overflow: auto;
+}
+.aiws-office-graph { position: relative; }
+.aiws-office-edges { position: absolute; inset: 0; pointer-events: none; color: var(--office-muted); }
+.aiws-office-edges > path { fill: none; stroke: currentColor; stroke-width: 1.4; }
+.aiws-office-edges > path[data-kind="revision"] { stroke: var(--office-attention); stroke-dasharray: 6 4; }
+.aiws-office-edges > path[data-kind="superseded"] { stroke-dasharray: 2 5; }
+.aiws-office-node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  padding: 8px 12px;
+  border: 1px solid var(--office-line);
+  border-radius: 8px;
+  background: light-dark(#fff, #1b1d21);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: start;
+  overflow: hidden;
+}
+.aiws-office-node[aria-pressed="true"], .aiws-office-node:hover { border-color: var(--office-accent); }
+.aiws-office-node[data-history="true"] { border-style: dashed; }
+.aiws-office-node span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--office-muted); }
+.aiws-office-node strong {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 1.25;
+  margin-block: 2px 4px;
+}
+.aiws-office-node .aiws-office-node-state { font-weight: 650; }
+.aiws-office-node[data-tone="progress"] .aiws-office-node-state { color: var(--office-accent); }
+.aiws-office-node[data-tone="success"] .aiws-office-node-state { color: var(--office-success); }
+.aiws-office-node[data-tone="attention"] .aiws-office-node-state { color: var(--office-attention); }
+.aiws-office-detail { margin-block-start: 14px; border: 1px solid var(--office-line); border-radius: 9px; padding: 12px 14px; }
+.aiws-office-detail details { margin-block-start: 10px; }
+.aiws-office-detail .aiws-office-facts {
+  display: grid;
+  gap: 4px 14px;
+  grid-template-columns: minmax(86px, max-content) minmax(0, 1fr);
+  margin-block-start: 12px;
+}
+.aiws-office-facts dt { color: var(--office-muted); }
+.aiws-office-facts dd { margin: 0; white-space: pre-wrap; }
+.aiws-office .aiws-office-records { display: grid; gap: 8px; list-style: none; margin-block-start: 8px; padding: 0; }
+.aiws-office-records > li { display: grid; gap: 2px; min-width: 0; padding: 8px 10px; border-radius: 6px; background: var(--office-fill); }
+.aiws-office-records > li > span { white-space: pre-wrap; }
+.aiws-office-review { margin-block-start: 6px; }
+.aiws-office-review ul { padding-inline-start: 18px; }
+.aiws-office-settings-controls { align-items: center; margin-block: 16px 8px; }
+.aiws-office-agent-list { list-style: none; padding: 0; }
+.aiws-office-agent { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 12px 0; border-block-end: 1px solid var(--office-line); }
+.aiws-office-agent p { color: var(--office-muted); }
+.aiws-office-agent h3 + p { margin-block-start: 4px; }
+.aiws-office-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.aiws-office-plan-card {
+  margin: 10px 0 4px;
+  border: 1px solid var(--office-line);
+  border-radius: 9px;
+  background: var(--office-fill);
+  overflow: hidden;
+}
+.aiws-office-plan-card > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-block-end: 1px solid var(--office-line);
+}
+.aiws-office-plan-card > header > span { color: var(--office-muted); font-size: 12px; }
+.aiws-office-plan-card > pre {
+  margin: 0;
+  padding: 11px 12px;
+  overflow: auto;
+  white-space: pre-wrap;
+  font: inherit;
+  line-height: 1.55;
+}
+@media (max-width: 460px) {
+  .aiws-office-agent { display: grid; }
+  .aiws-office-actions { justify-content: flex-start; }
+}

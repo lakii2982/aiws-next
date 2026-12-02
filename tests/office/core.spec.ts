@@ -1,0 +1,203 @@
+import { execFile } from 'node:child_process'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it } from 'vitest'
+import { CoreError, CoreMcpTransport, CoreOffice, sha256 } from '../../src/office/core.ts'
+import type { CoreTransport } from '../../src/office/core.ts'
+import type { OfficeTask, StepSpec } from '../../src/office/engine.ts'
+import { OfficeMaterials } from '../../src/office/materials.ts'
+
+const exec = promisify(execFile)
+const roots: string[] = []
+async function fixture() {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'next-core-'))
+  roots.push(root)
+  return root
+}
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+})
+
+const jid = 'JOB-0001'
+const project = { project_id: 'PRJ-0001', name: 'Fixture', path: 'fixtures/PROJECT-001_Fixture' }
+const alternative = { project_id: 'PRJ-0002', name: 'Other', path: 'fixtures/PROJECT-002_Other' }
+const work = { jid, title: 'fixture work', projectId: project.project_id }
+const opened = { sessionId: 'session-1', requestId: 'pending-original-message-1', intent: 'fixture work', newTask: true }
+const state = { id: jid, projectId: project.project_id, revision: 1, intent: opened.intent }
+
+class TestCore implements CoreTransport {
+  bindings = new Map<string, string>()
+  requests = new Map<string, string>()
+  writes = 0
+  revision = 1
+  graph: unknown = null
+  loseBinding = false
+  loseSave = false
+  requireLease = false
+  lease?: string
+  claims = 0
+
+  async call(op: string, params: Record<string, unknown>): Promise<unknown> {
+    const pid = this.requests.get(opened.requestId) ?? project.project_id
+    const scope = pid === project.project_id ? project : alternative
+    const brief = {
+      job_id: jid, title: work.title, revision: this.revision, scope: { project_ids: [pid] },
+      directories: [{ project_id: pid, work: `${scope.path}/工作/${jid}` }],
+    }
+    switch (op) {
+      case 'open_work': {
+        const selected = [project, alternative].find(row => row.project_id === params.project || row.name === params.project)
+        if (params.new_task && selected) {
+          const id = String(params.request_id)
+          const replayed = this.requests.has(id)
+          if (replayed && this.requests.get(id) !== selected.project_id) throw new CoreError('CONFLICT', 'Request ID reused')
+          this.requests.set(id, selected.project_id)
+          // Real shorter deployments can omit the entire work and binding body.
+          return { status: 'work_open', job_id: jid, project_id: selected.project_id, replayed }
+        }
+        if (params.jid) {
+          if (selected && selected.project_id !== pid) throw new CoreError('INVALID_SCOPE', 'Task outside project')
+          return { status: 'opened', work: brief, project_id: pid }
+        }
+        return { status: 'candidates', reason: selected ? 'no_task' : params.project ? 'unknown_project' : 'no_project',
+          projects: selected ? [selected] : [project, alternative], session_binding: { state: 'unbound' } }
+      }
+      case 'list_projects': return { items: [project, alternative] }
+      case 'resolve_job': return { task: brief }
+      case 'resume_session':
+        if (!this.bindings.has(String(params.session_id))) throw new CoreError('INVALID_DATA', 'Cannot read session')
+        return brief
+      case 'bind_session':
+        this.bindings.set(String(params.session_id), jid)
+        if (this.loseBinding) throw new CoreError('TIMEOUT', 'Binding receipt lost')
+        return brief
+      case 'get_orchestration': return { job_id: jid, revision: this.revision, orchestration: this.graph }
+      case 'claim_job':
+        if (this.lease) throw new CoreError('CLAIMED', 'Already owned')
+        if (this.revision !== params.revision) throw new CoreError('CONFLICT', 'Wrong revision')
+        this.revision++
+        this.claims++
+        this.lease = 'fake-core-lease'
+        return { job_id: jid, lease: { token: this.lease, expires: Date.now() / 1000 + 120 } }
+      case 'save_orchestration':
+        if (this.requireLease && (!this.lease || this.lease !== params.lease_token)) throw new CoreError('LEASE_REQUIRED', 'Claim required')
+        if (this.revision !== params.revision) throw new CoreError('CONFLICT', 'Wrong revision')
+        this.revision++
+        this.graph = params.plan
+        this.writes++
+        if (this.loseSave) throw new CoreError('TIMEOUT', 'Write receipt lost')
+        return { job_id: jid, revision: this.revision, orchestration: this.graph }
+      default: throw new Error(`Unexpected tool: ${op}`)
+    }
+  }
+}
+
+describe('Core office adapter', () => {
+  it('keeps candidate discovery read-only and recovers a compact receipt and a lost binding', async () => {
+    const transport = new TestCore()
+    const core = new CoreOffice({ transport, workspace: await fixture() })
+    expect(await core.open(opened)).toMatchObject({ status: 'candidates', projects: [{ id: project.project_id }, { id: alternative.project_id }] })
+    expect(transport.requests.size).toBe(0)
+    expect(transport.bindings.size).toBe(0)
+
+    transport.loseBinding = true
+    expect(await core.open({ ...opened, project: project.name })).toMatchObject({ status: 'opened', task: work, bound: true })
+    expect(await core.open({ ...opened, project: project.project_id })).toMatchObject({ status: 'opened', task: work, replayed: true })
+    await expect(core.open({ ...opened, project: alternative.name })).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(core.open({ sessionId: 'another-session', intent: 'Continue fixture work', jid, project: alternative.name }))
+      .rejects.toMatchObject({ code: 'INVALID_SCOPE' })
+    expect(transport.bindings.has('another-session')).toBe(false)
+    expect(await core.open({ sessionId: 'another-session', intent: 'Continue fixture work', jid })).toMatchObject({ status: 'opened', task: work })
+    expect(await core.session(opened.sessionId)).toMatchObject(work)
+    expect(await core.session('another-session')).toMatchObject(work)
+    expect(await core.session('never-bound')).toBeUndefined()
+  })
+
+  it('persists a required Core lease across adapters and leaves another owner’s lease in place', async () => {
+    const transport = new TestCore()
+    const workspace = await fixture()
+    transport.requireLease = true
+    transport.lease = 'external-owner'
+    const core = new CoreOffice<typeof state>({ transport, workspace })
+    await expect(core.compareAndSwap(jid, null, state)).rejects.toMatchObject({ code: 'CLAIMED' })
+    expect(transport.writes).toBe(0)
+    transport.lease = undefined
+    expect(await core.compareAndSwap(jid, null, state)).toBe(true)
+    const restarted = new CoreOffice<typeof state>({ transport, workspace })
+    expect(await restarted.compareAndSwap(jid, 1, { ...state, revision: 2 })).toBe(true)
+    expect(transport.claims).toBe(1)
+  })
+
+  it('uses the Core job revision and detects completion after a lost CAS receipt', async () => {
+    const transport = new TestCore()
+    const core = new CoreOffice<typeof state>({ transport, workspace: await fixture() })
+    expect(await core.load(jid)).toBeUndefined()
+    transport.loseSave = true
+    expect(await core.compareAndSwap(jid, null, state)).toBe(true)
+    expect(await core.load(jid)).toEqual(state)
+    expect(await core.compareAndSwap(jid, null, state)).toBe(false)
+    transport.revision++ // an independent Core update such as receiving another source
+    transport.loseSave = false
+    const proposals = [{ ...state, revision: 2, intent: 'one' }, { ...state, revision: 2, intent: 'two' }]
+    expect((await Promise.all(proposals.map(next => core.compareAndSwap(jid, 1, next)))).sort()).toEqual([false, true])
+    expect(transport.writes).toBe(2)
+    expect(proposals).toContainEqual(await core.load(jid))
+  })
+})
+
+const cli = process.env.AIWS_TEST_CORE_CLI
+const mcp = process.env.AIWS_TEST_CORE_MCP
+it.skipIf(!cli || !mcp)('uses the deployed Core MCP release in an isolated workspace', { timeout: 60_000 }, async () => {
+  const root = await fixture()
+  const workspace = join(root, 'Workspace')
+  await exec(cli!, ['--workspace', workspace, 'init'])
+  const transport = new CoreMcpTransport(mcp!, workspace, 20_000)
+  const core = new CoreOffice({ workspace, transport })
+  const task: OfficeTask = { ...state, phase: 'awaiting-authorization', requestId: opened.requestId, sessionId: opened.sessionId,
+    materials: [], materialHistory: [], steps: [], planHistory: [], receipts: [] }
+  try {
+    const created = await transport.call('create_project', { name: project.name }) as { project_id: string }
+    expect(created.project_id).toBe(project.project_id)
+    expect(await core.open(opened)).toMatchObject({ status: 'candidates' })
+    const original = await core.open({ ...opened, project: project.name })
+    expect(original).toMatchObject({ status: 'opened', task: work, bound: true })
+    expect(await core.open({ ...opened, project: project.project_id })).toMatchObject({ status: 'opened', task: work, replayed: true })
+    expect(await core.compareAndSwap(jid, null, task)).toBe(true)
+    expect(await core.load(jid)).toEqual(task)
+    expect(await core.open({ sessionId: 'follow-up', intent: '继续', jid })).toMatchObject({ status: 'opened', task: work })
+    expect(await core.session(opened.sessionId)).toMatchObject(work)
+
+    const bytes = Buffer.from([0x50, 0x4b, 0x00, 0x01, 0xf8, 0xff])
+    const materials = new OfficeMaterials({ root: join(root, 'materials'), core, attachments: async () => bytes })
+    const attachment = await materials.receive({ id: 'a', name: 'fixture.bin', source: 'attachment', reference: 'attachment-1',
+      attachment: { sessionId: opened.sessionId, messageId: 'message-1', attachmentId: 'attachment-1' } })
+    expect(attachment).toMatchObject({ status: 'available', version: sha256(bytes) })
+    const receipt = await materials.fileInProject(jid, project.project_id, attachment)
+    expect(await readFile(join(workspace, receipt.path))).toEqual(bytes)
+    const projectSource = await core.readProjectFile(project.project_id, '资料/fixture.bin')
+    expect(projectSource.bytes).toEqual(bytes)
+    const spec: StepSpec = { id: 'prepare', title: '整理材料', instructions: '整理已固定的原始材料', executor: { kind: 'dsh' },
+      dependencies: [], materials: [], outputs: [{ key: 'draft', kind: 'file' }] }
+    const plan: OfficeTask = { ...task, revision: 2, plan: { revision: 1, reason: '验收流程', stepIds: [spec.id, 'review'] },
+      steps: [{ id: spec.id, spec, attempts: [] }, { id: 'review', spec: { ...spec, id: 'review', title: '独立复核',
+        dependencies: [spec.id], executor: { kind: 'bridge' }, outputs: [] }, attempts: [] }] }
+    expect(await core.compareAndSwap(jid, 1, plan)).toBe(true)
+    const graph = await core.get(jid)
+    expect(graph.state).toEqual(plan)
+    expect(Object.values(graph.graph?.nodes as Record<string, unknown>)).toEqual([
+      expect.objectContaining({ title: '整理材料', status: 'ready' }),
+      expect.objectContaining({ title: '独立复核', status: 'blocked', dependencies: [expect.any(String)] }),
+    ])
+
+    await transport.call('initialize_project_git', { project_id: project.project_id })
+    const observed = await core.readProjectFile(project.project_id, '资料/fixture.bin')
+    expect(observed.commit).toBeTruthy()
+    await writeFile(join(workspace, receipt.path), 'live content has changed')
+    const pinned = await core.readProjectFile(project.project_id, '资料/fixture.bin', observed.commit)
+    expect(pinned.bytes).toEqual(bytes)
+  } finally {
+    core.close()
+  }
+})
