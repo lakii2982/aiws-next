@@ -179,6 +179,7 @@ export interface CoreOfficeOptions {
 }
 
 interface OfficeRecord { id: string; projectId: string; revision: number; intent: string }
+type FlowRecord<T> = Pick<CoreTask, 'jid' | 'title' | 'projectId'> & { state?: T; legacy: boolean }
 interface CoreLease { token: string; expires: number }
 const OFFICE_STATE = 'aiws-next-office-state-v1'
 
@@ -292,14 +293,12 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
     return { jid, projectId: pid, revision: revision(record.revision)!, title: str(record.title) ?? jid, workRoot: resolve(root, work) }
   }
 
-  async session(sessionId: string): Promise<CoreTask | undefined> {
+  private async sessionJob(sessionId: string): Promise<string | undefined> {
     try {
       const current = object(await this.transport.call('resume_session', { session_id: sessionId }))
       const jid = workJobId(current)
       if (!jid) throw new CoreError('CORE_PROTOCOL', 'Core returned no task for this binding')
-      const saved = await this.get(jid)
-      const pid = saved.state?.projectId
-      return this.task(jid, pid)
+      return jid
     } catch (error) {
       // This Core release reports a missing session record as INVALID_DATA.
       // Verify unbound explicitly so a corrupted binding or task remains visible.
@@ -307,6 +306,54 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
       const probe = object(await this.transport.call('open_work', { intent: '查询会话绑定', session_id: sessionId }))
       if (object(probe.session_binding).state === 'unbound') return undefined
       throw error
+    }
+  }
+
+  async session(sessionId: string): Promise<CoreTask | undefined> {
+    const jid = await this.sessionJob(sessionId)
+    if (!jid) return
+    const { state } = await this.get(jid)
+    return this.task(jid, state?.projectId)
+  }
+
+  /** Only the display path may read Core's local commit mirror. Commands still go through Core. */
+  async flowSession(sessionId: string, fresh = false): Promise<FlowRecord<T> | undefined> {
+    if (!fresh && !this.options.transport) {
+      const local = await this.localFlowSession(sessionId)
+      if (local) return local
+    }
+    const jid = await this.sessionJob(sessionId)
+    if (!jid) return
+    const { state, graph } = await this.get(jid)
+    const { title, projectId } = await this.task(jid, state?.projectId)
+    return { jid, title, projectId, state, legacy: Boolean(graph && !state) }
+  }
+
+  private async localFlowSession(sessionId: string): Promise<FlowRecord<T> | undefined> {
+    const root = join(this.workspace, '.workspace')
+    const bindingPath = join(root, 'sessions', sha256(sessionId) + '.json')
+    const read = async (path: string) => {
+      // Keep the projection on this workspace's canonical record paths.
+      if (await realpath(path) !== path) throw new CoreError('INVALID_SCOPE', 'Redirected Core record')
+      return object(JSON.parse(await readFile(path, 'utf8')))
+    }
+    try {
+      const binding = await read(bindingPath)
+      const jid = str(binding.jid)
+      if (binding.schema_version !== 1 || binding.session_id !== sessionId || !jid || !/^JOB-\d+$/u.test(jid)) return
+      const job = await read(join(root, 'jobs', jid, 'job.json'))
+      const title = str(job.title)
+      if (job.schema_version !== 1 || !title) return
+      const { state, graph } = this.decode(jid, { ...job, orchestration: job.orchestration ?? null })
+      const scopes = strings(object(job.scope).project_ids)
+      const projectId = state?.projectId ?? (scopes.length === 1 ? scopes[0] : undefined)
+      if (!projectId || !scopes.includes(projectId) || !strings(binding.project_ids).includes(projectId)) return
+      const current = await read(bindingPath)
+      if (!isDeepStrictEqual(binding, current)) return
+      return { jid, title, projectId, state, legacy: Boolean(graph && !state) }
+    } catch {
+      // Missing or unrecognized local records are resolved by Core itself.
+      return undefined
     }
   }
 

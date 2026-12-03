@@ -14,8 +14,8 @@ async function call<T>(rpc: ClientConnectionRpc, method: string, args: object, s
 }
 
 export const officeRpc = {
-  snapshot: (rpc: ClientConnectionRpc, sessionId: string, signal: AbortSignal) =>
-    call<TaskSnapshot>(rpc, 'snapshot', { sessionId }, signal),
+  snapshot: (rpc: ClientConnectionRpc, sessionId: string, signal: AbortSignal, fresh = false) =>
+    call<TaskSnapshot>(rpc, 'snapshot', fresh ? { sessionId, fresh } : { sessionId }, signal),
   listAgents: (rpc: ClientConnectionRpc, signal: AbortSignal) =>
     call<OfficeAgent[]>(rpc, 'listAgents', {}, signal),
   setAgent: (rpc: ClientConnectionRpc, id: string, enabled: boolean, signal: AbortSignal) =>

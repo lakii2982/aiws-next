@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { FlowTask, TaskSnapshot } from './contract.ts'
 import { TaskGraph } from './graph.tsx'
 import { FileList, formatTime, MaterialList, statusLabel, type OpenFile } from './presentation.tsx'
@@ -24,15 +24,16 @@ function useSnapshot(connection: OfficeConnection, sessionId: string) {
   const generation = useSyncExternalStore(connection.generation.subscribe, connection.generation.getSnapshot)
   const [result, setResult] = useState<FlowRead>({})
   const [refresh, setRefresh] = useState(0)
+  const requestedRefresh = useRef(refresh)
   const offline = state === 'disconnected' || state === 'connecting'
   useEffect(() => {
     if (offline) return
     const lifetime = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
-    const read = async () => {
-      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(TIMEOUT_MS)])
+    const read = async (fresh = false) => {
+      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(fresh ? 30_000 : TIMEOUT_MS)])
       try {
-        const snapshot = await officeRpc.snapshot(connection.rpc, sessionId, signal)
+        const snapshot = await officeRpc.snapshot(connection.rpc, sessionId, signal, fresh)
         if (lifetime.signal.aborted) return
         signal.throwIfAborted()
         if (snapshot.sessionId !== sessionId) throw new Error('Unexpected session in task snapshot')
@@ -50,7 +51,8 @@ function useSnapshot(connection: OfficeConnection, sessionId: string) {
         if (!lifetime.signal.aborted) timer = setTimeout(() => { void read() }, POLL_MS)
       }
     }
-    void read()
+    void read(requestedRefresh.current !== refresh)
+    requestedRefresh.current = refresh
     return () => { lifetime.abort(); clearTimeout(timer) }
   }, [connection, offline, generation, refresh, sessionId])
   return {
