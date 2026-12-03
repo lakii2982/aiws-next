@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { link, lstat, mkdir, open, realpath, unlink, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, open, realpath, stat, unlink, writeFile, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { ActualRun, Dispatch, OfficeArtifact, OfficeArtifacts, RunIdentity, RunOutput } from './engine.ts'
 
@@ -18,21 +18,51 @@ export function leaf(name: string) {
   return name
 }
 
-export async function readRegularFile(path: string, root?: string): Promise<Buffer> {
+async function withRegularFile<T>(path: string, root: string | undefined, read: (file: FileHandle, size: number) => Promise<T>) {
   const canonical = await realpath(path)
   if (canonical !== path || (root && !contained(root, canonical))) throw new Error('文件位于允许目录之外或经过了链接')
   const handle = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
-    const before = await handle.stat()
-    if (!before.isFile() || before.nlink !== 1) throw new Error('需要普通文件')
-    const bytes = await handle.readFile()
-    const after = await handle.stat()
-    if (bytes.length !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs
-      || before.ctimeMs !== after.ctimeMs || await realpath(path) !== canonical) throw new Error('文件读取期间发生变化')
-    return bytes
+    const before = await handle.stat({ bigint: true })
+    if (!before.isFile() || before.nlink !== 1n) throw new Error('需要普通文件')
+    const result = await read(handle, Number(before.size))
+    const after = await handle.stat({ bigint: true })
+    const current = await stat(canonical, { bigint: true })
+    if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
+      before.ino !== current.ino || before.dev !== current.dev || await realpath(path) !== canonical) {
+      throw new Error('文件读取期间发生变化')
+    }
+    return result
   } finally {
     await handle.close()
   }
+}
+
+export function readRegularFile(path: string, root?: string): Promise<Buffer> {
+  return withRegularFile(path, root, async (file, size) => {
+    const bytes = await file.readFile()
+    if (bytes.length !== size) throw new Error('文件读取不完整')
+    return bytes
+  })
+}
+
+type FilePreview = { byteLength: number; sha256: string; bytes?: Buffer }
+
+function previewRegularFile(path: string, root: string, byteLimit: number): Promise<FilePreview> {
+  return withRegularFile(path, root, async (file, size) => {
+    const bytes = size <= byteLimit ? Buffer.alloc(size) : undefined
+    const buffer = bytes ?? Buffer.allocUnsafe(64 * 1024)
+    const digest = createHash('sha256')
+    let offset = 0
+    while (offset < size) {
+      const start = bytes ? offset : 0
+      const { bytesRead } = await file.read(buffer, start, Math.min(buffer.length - start, size - offset), offset)
+      if (!bytesRead) throw new Error('文件读取不完整')
+      digest.update(buffer.subarray(start, start + bytesRead))
+      offset += bytesRead
+    }
+    return { byteLength: size, sha256: digest.digest('hex'), bytes }
+  })
 }
 
 async function ensureDirectory(path: string) {
@@ -182,15 +212,15 @@ export class OfficeFiles implements OfficeArtifacts {
   async check(artifact: OfficeArtifact) {
     try {
       const root = join(this.attempt(artifact), 'registered')
-      return sha256(await readRegularFile(artifact.location, root)) === artifact.sha256
+      return (await previewRegularFile(artifact.location, root, 0)).sha256 === artifact.sha256
     } catch {
       return false
     }
   }
 
-  async workerInput(work: WorkPackage, path: string) {
+  async workerInputPreview(work: WorkPackage, path: string, byteLimit = 120_000): Promise<FilePreview> {
     if (!work.inputs.some(input => input.path === path)) throw new Error('该路径不在固定输入清单中，请用文件工具或命令直接读取。')
-    return readRegularFile(join(work.cwd, path), join(work.cwd, 'inputs'))
+    return previewRegularFile(join(work.cwd, path), join(work.cwd, 'inputs'), byteLimit)
   }
 
   async workerReport(dispatch: Dispatch, result: unknown) {

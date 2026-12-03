@@ -232,15 +232,15 @@ describe('office host intake', () => {
   it.each([true, false])('returns verifiable byte metadata alongside decoded worker text (BOM=%s)', async bom => {
     const content = '签到后请入座。\n'
     const bytes = Buffer.from((bom ? '\uFEFF' : '') + content)
-    const workerInput = vi.fn(async () => bytes)
+    const workerInputPreview = vi.fn(async () => ({ byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), bytes }))
     const host = Object.assign(Object.create(OfficeHost.prototype), {
-      native: { worker: () => ({ work: { inputs: [] } }) }, files: { workerInput },
+      native: { worker: () => ({ work: { inputs: [] } }) }, files: { workerInputPreview },
     }) as OfficeHost
     const read = host.workerTools(agent).find(tool => tool.name === 'step_read')!
     await expect(read.execute({ path: 'inputs/1/notice.txt' }, new AbortController().signal)).resolves.toEqual({
       text: content, byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), utf8Bom: bom,
     })
-    expect(workerInput).toHaveBeenCalledWith({ inputs: [] }, 'inputs/1/notice.txt')
+    expect(workerInputPreview).toHaveBeenCalledWith({ inputs: [] }, 'inputs/1/notice.txt')
   })
 
   it.each([
@@ -372,24 +372,38 @@ describe('office host intake', () => {
     expect(f.materials.receive).toHaveBeenCalledWith(expect.objectContaining(source), firstProject.id)
   })
 
-  it('does not report a plain text placeholder as a completed workbook', async () => {
+  it.each(['明细.xlsx', '宏报表.XLSM', '文稿.odt'])('does not report a text placeholder as a completed %s', async filename => {
     const host = Object.assign(Object.create(OfficeHost.prototype), {
-      native: { worker: () => ({ dispatch: { step: { outputs: [{ key: 'book', kind: 'file', filename: '明细.xlsx' }] } } }) },
+      native: { worker: () => ({ dispatch: { step: { outputs: [{ key: 'book', kind: 'file', filename }] } } }) },
     }) as OfficeHost
     const write = host.workerTools(agent).find(tool => tool.name === 'step_write')!
     await expect(write.execute({ key: 'book', text: '表格内容', finish: true }, new AbortController().signal))
-      .rejects.toThrow('outputs/明细.xlsx')
+      .rejects.toThrow('outputs/' + filename)
   })
 
   it('points the worker to the actual file when a text preview cannot represent it', async () => {
     const bytes = Buffer.from([0x50, 0x4b, 0, 0xff])
     const path = 'inputs/1/清单.xlsx'
     const host = Object.assign(Object.create(OfficeHost.prototype), {
-      native: { worker: () => ({ work: { inputs: [{ path }] } }) }, files: { workerInput: async () => bytes },
+      native: { worker: () => ({ work: { inputs: [{ path }] } }) }, files: {
+        workerInputPreview: async () => ({ byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), bytes }),
+      },
     }) as OfficeHost
     const read = host.workerTools(agent).find(tool => tool.name === 'step_read')!
     await expect(read.execute({ path }, new AbortController().signal)).resolves.toMatchObject({
       path, byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), hint: expect.stringContaining('命令'),
+    })
+  })
+
+  it('returns a large fixed input path without requesting its buffered contents', async () => {
+    const path = 'inputs/1/历史资料.csv'
+    const workerInputPreview = vi.fn(async () => ({ byteLength: 120_001, sha256: 'a'.repeat(64) }))
+    const host = Object.assign(Object.create(OfficeHost.prototype), {
+      native: { worker: () => ({ work: { inputs: [{ path }] } }) }, files: { workerInputPreview },
+    }) as OfficeHost
+    const read = host.workerTools(agent).find(tool => tool.name === 'step_read')!
+    await expect(read.execute({ path }, new AbortController().signal)).resolves.toEqual({
+      path, byteLength: 120_001, sha256: 'a'.repeat(64), hint: expect.stringContaining('分段读取'),
     })
   })
 

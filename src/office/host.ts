@@ -7,7 +7,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import { isUtf8 } from 'node:buffer'
 import { mkdir, realpath } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { z } from 'zod'
 import type { FlowFile, FlowMaterial, FlowTask, TaskSnapshot } from '../office-client/contract.ts'
@@ -41,6 +41,7 @@ const plan = z.object({
   jid: jidSchema, revision, reason: short, steps: z.array(step).optional(),
   delivery: z.object({ mode: z.enum(['draft', 'formal']), outputs: z.array(ref).min(1) }).strict().optional(),
 }).strict()
+const textFileExtensions = new Set(['', '.txt', '.md', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.html', '.htm', '.svg'])
 const material = z.object({
   source: z.enum(['attachment', 'path', 'project']),
   name, reference: z.string().trim().max(1000), replace: key.optional(),
@@ -902,14 +903,14 @@ export class OfficeHost {
     const entries: ToolSpec[] = [
       tool('step_inputs', '读取本步骤已固定的输入清单。', z.object({}).strict(), () => assignment.work.inputs),
       tool('step_read', '快速查看已固定输入。文本返回正文，大文件和二进制返回路径与摘要，可再用文件工具或命令处理。', z.object({ path: z.string().min(1) }).strict(), async args => {
-        const bytes = await this.files.workerInput(assignment.work, args.path)
-        const metadata = { byteLength: bytes.byteLength, sha256: sha256(bytes) }
-        if (bytes.length > 120_000 || bytes.includes(0) || !isUtf8(bytes)) {
+        const preview = await this.files.workerInputPreview(assignment.work, args.path)
+        const metadata = { byteLength: preview.byteLength, sha256: preview.sha256 }
+        if (!preview.bytes || preview.bytes.includes(0) || !isUtf8(preview.bytes)) {
           return { ...metadata, path: args.path, hint: '请在当前工作目录用文件工具或命令分段读取或解析原件。' }
         }
         return {
-          text: new TextDecoder().decode(bytes), ...metadata,
-          utf8Bom: bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
+          text: new TextDecoder().decode(preview.bytes), ...metadata,
+          utf8Bom: preview.bytes[0] === 0xef && preview.bytes[1] === 0xbb && preview.bytes[2] === 0xbf,
         }
       }),
       tool('step_write', '写入约定的 UTF-8 文本文件。Office、PDF 等请用相应工具生成到 outputs/ 后用 step_submit 提交。', z.object({
@@ -920,7 +921,7 @@ export class OfficeHost {
           throw new Error('此步骤没有约定该文本文件。')
         }
         const filename = leaf(output.filename)
-        if (/\.(?:xlsx?|docx?|pptx?|pdf|zip|png|jpe?g)$/iu.test(filename)) {
+        if (!textFileExtensions.has(extname(filename).toLowerCase())) {
           throw new Error(`step_write 只能保存 UTF-8 文本。请用文件工具或命令生成 outputs/${filename}，再用 step_submit 提交。`)
         }
         const bytes = Buffer.from(args.text)

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { Dispatch, OfficeArtifact } from '../../src/office/engine.ts'
-import { OfficeFiles, pinFile, sha256 } from '../../src/office/files.ts'
+import { OfficeFiles, pinFile, sha256, type WorkPackage } from '../../src/office/files.ts'
 import { workerReport } from '../../src/office/report.ts'
 
 describe('office worker output reports', () => {
@@ -70,6 +70,21 @@ describe('office worker output reports', () => {
       const registered = await files.register(dispatch, { key: 'slides', location: filename })
       expect(registered.sha256).toBe(sha256(bytes))
       expect(await files.check({ ...identity, ...registered, key: 'slides', kind: 'file', versionId: 'v1' })).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('streams a large fixed input into its hash without retaining a preview buffer', async () => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'aiws-large-input-'))
+    try {
+      const files = new OfficeFiles(root)
+      const cwd = join(root, 'run')
+      const path = 'inputs/1/source.txt'
+      const bytes = Buffer.alloc(120_001, 0x61)
+      await pinFile(join(cwd, path), bytes)
+      const work: WorkPackage = { cwd, prompt: '', inputs: [{ name: 'source.txt', version: 'v1', path }] }
+      await expect(files.workerInputPreview(work, path)).resolves.toEqual({ byteLength: bytes.length, sha256: sha256(bytes) })
     } finally {
       await rm(root, { recursive: true, force: true })
     }

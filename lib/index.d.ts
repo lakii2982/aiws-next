@@ -325,6 +325,11 @@ interface OfficeArtifacts {
 }
 //#endregion
 //#region src/office/files.d.ts
+type FilePreview = {
+  byteLength: number;
+  sha256: string;
+  bytes?: Buffer;
+};
 interface WorkerInput {
   name: string;
   version: string;
@@ -351,7 +356,7 @@ declare class OfficeFiles implements OfficeArtifacts {
     sha256: string;
   }>;
   check(artifact: OfficeArtifact): Promise<boolean>;
-  workerInput(work: WorkPackage, path: string): Promise<Buffer<ArrayBufferLike>>;
+  workerInputPreview(work: WorkPackage, path: string, byteLimit?: number): Promise<FilePreview>;
   workerReport(dispatch: Dispatch, result: unknown): Promise<void>;
   resultReport(dispatch: Dispatch, bridge?: boolean): Promise<any>;
 }

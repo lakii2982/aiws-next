@@ -98,7 +98,7 @@ export function LocalAgents({ connection, onStartWork }: { connection: OfficeCon
   return <section className="aiws-office aiws-office-settings" aria-label="本地代理">
     <style>{styles}</style>
     <header className="aiws-office-toolbar">
-      <div><h2>本地代理</h2><p className="aiws-office-muted">在此管理工作主控可以派工的本地代理。</p></div>
+      <div><h2>本地代理</h2><p className="aiws-office-muted">已启用的代理使用本机 CLI 权限，可访问任务目录以外的文件和已登录服务。</p></div>
       <button className="aiws-office-button" type="button" onClick={onStartWork}>打开工作主控</button>
     </header>
     {!local && <p className="aiws-office-notice">请在本机 DSH 桌面管理代理。</p>}
