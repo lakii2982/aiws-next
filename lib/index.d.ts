@@ -446,6 +446,10 @@ interface OfficeRecord {
   revision: number;
   intent: string;
 }
+type FlowRecord<T> = Pick<CoreTask, 'jid' | 'title' | 'projectId'> & {
+  state?: T;
+  legacy: boolean;
+};
 declare class CoreOffice<T extends OfficeRecord = OfficeTask> {
   private readonly options;
   readonly workspace: string;
@@ -456,7 +460,11 @@ declare class CoreOffice<T extends OfficeRecord = OfficeTask> {
   resolveProject(selection: string): Promise<CoreProject | undefined>;
   private project;
   task(jid: string, project?: string): Promise<CoreTask>;
+  private sessionJob;
   session(sessionId: string): Promise<CoreTask | undefined>;
+  /** Only the display path may read Core's local commit mirror. Commands still go through Core. */
+  flowSession(sessionId: string, fresh?: boolean): Promise<FlowRecord<T> | undefined>;
+  private localFlowSession;
   bindSession(sessionId: string, jid: string, project?: string): Promise<CoreTask>;
   open(input: CoreOpenInput): Promise<CoreOpenResult>;
   private decode;
@@ -674,7 +682,7 @@ declare class OfficeHost {
   private receiptMessage;
   private findReceipt;
   private presentReceipt;
-  snapshot(sessionId: string): Promise<TaskSnapshot>;
+  snapshot(sessionId: string, fresh?: boolean): Promise<TaskSnapshot>;
   openFile(sessionId: string, id: string, signal: AbortSignal): Promise<boolean>;
   workerTools(agent: Agent): ToolSpec[];
   controllerTools(agent: Agent): ToolSpec[];
@@ -698,8 +706,12 @@ declare const Config: s<Schemastery.ObjectS<NoInfer<{
 }>>, "plain">;
 type Role = 'controller' | 'worker';
 declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    'aiws-office/not-controller': Record<string, never>;
+    'aiws-office/setup': Record<string, never>;
+  }
   interface TypertRemoteMap {
-    'aiwsOffice/snapshot': (sessionId: SessionId) => Promise<TaskSnapshot>;
+    'aiwsOffice/snapshot': (sessionId: SessionId, fresh?: boolean) => Promise<TaskSnapshot>;
     'aiwsOffice/listAgents': () => Promise<OfficeAgent[]>;
     'aiwsOffice/setAgent': (id: string, enabled: boolean) => Promise<boolean>;
     'aiwsOffice/probeAgent': (id: string) => Promise<boolean>;
@@ -715,7 +727,7 @@ declare class OfficeRemote extends TypertRemoteService {
   private readonly host;
   static inject: string[];
   constructor(ctx: Context, host: () => Promise<OfficeHost>);
-  snapshot(sessionId: SessionId, signal: AbortSignal): Promise<TaskSnapshot>;
+  snapshot(sessionId: SessionId, fresh: boolean | undefined, signal: AbortSignal): Promise<TaskSnapshot>;
   listAgents(): Promise<OfficeAgent[]>;
   setAgent(id: string, enabled: boolean): Promise<boolean>;
   probeAgent(id: string): Promise<true>;
