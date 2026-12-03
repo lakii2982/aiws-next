@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { FlowTask, TaskSnapshot } from './contract.ts'
-import { TaskGraph } from './graph.tsx'
+import { isArchived, TaskGraph } from './graph.tsx'
 import { FileList, formatTime, MaterialList, statusLabel, type OpenFile } from './presentation.tsx'
 import { officeRpc, OfficeRpcError, type OfficeConnection } from './rpc.ts'
 import styles from './office.css?raw'
@@ -63,6 +63,12 @@ function useSnapshot(connection: OfficeConnection, sessionId: string) {
 
 function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile }) {
   const names = new Map(task.steps.map(step => [step.id, step.title]))
+  const planVersions = task.planHistory.filter(plan => plan.revision !== task.planRevision)
+    .sort((left, right) => right.revision - left.revision)
+  if (task.planRevision !== undefined) {
+    const stepIds = task.steps.filter(step => !isArchived(step)).map(step => step.id)
+    planVersions.unshift({ revision: task.planRevision, reason: task.planReason, stepIds })
+  }
   const attempts = task.steps.flatMap(step => step.attempts)
   const confirmed = attempts.filter(attempt => attempt.runId).length
   const unresolved = attempts.some(attempt => attempt.state === 'conflicting' ||
@@ -84,11 +90,13 @@ function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile })
     {task.waiting && <p className="aiws-office-notice">{task.waiting}</p>}
     {task.steps.length ? <TaskGraph task={task} openFile={openFile} /> : <p className="aiws-office-muted">等待制定计划。</p>}
     {task.materials.length > 0 && <details><summary>材料与版本 · {task.materials.length}</summary><MaterialList materials={task.materials} /></details>}
-    {(task.planHistory.length > 0 || task.planReason) && <details><summary>计划调整</summary><ol className="aiws-office-records">
-      {task.planReason && <li><strong>当前计划 v{task.planRevision}</strong><span>{task.planReason}</span></li>}
-      {task.planHistory.map(plan => <li key={plan.revision}><strong>计划 v{plan.revision}</strong>
-        {plan.reason && <span>{plan.reason}</span>}
-        <span>{plan.stepIds.map(id => names.get(id) ?? id).join('、') || '暂无步骤'}</span>
+    {(task.planHistory.length > 0 || task.planReason) && <details><summary>计划调整 · {planVersions.length}</summary><ol className="aiws-office-plan-timeline">
+      {planVersions.map(plan => <li key={plan.revision} className="aiws-office-plan-event">
+        <div className="aiws-office-plan-marker" aria-hidden="true" />
+        <div className="aiws-office-plan-content"><strong>{plan.revision === task.planRevision ? '当前计划' : '计划'} v{plan.revision}</strong>
+          {plan.reason && <span>{plan.reason}</span>}
+          <span>{plan.stepIds.map(id => names.get(id) ?? id).join('、') || '暂无步骤'}</span>
+        </div>
       </li>)}
     </ol></details>}
     {task.deliveries.length > 0 && <details open><summary>交付记录 · {task.deliveries.length}</summary><ul className="aiws-office-records">
