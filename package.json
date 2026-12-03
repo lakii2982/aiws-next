@@ -1,6 +1,6 @@
 {
   "name": "aiws-next",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Office task orchestration, independent review and delivery for DeepSeek Harness.",
   "license": "MIT",
   "repository": {
