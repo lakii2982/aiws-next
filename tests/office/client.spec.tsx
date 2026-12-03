@@ -173,7 +173,7 @@ describe('desktop task graph', () => {
     expect(call.mock.calls[2]![2]).toEqual({ args: { sessionId: 'north', id: 'file-v2' } })
   })
 
-  it('keeps historical results and distinguishes review-triggered revisions from replacement paths', async () => {
+  it('folds withdrawn steps out of the graph while retaining current revision paths', async () => {
     const original = { ...step('first-draft', '旧草稿'), historical: true, supersededBy: 'revision', state: 'historical', attempts: [
       { id: 'attempt-1', state: 'succeeded', agent: '已移除的代理', runId: 'run-first', protocol: 'cli', files: [] },
     ] }
@@ -185,16 +185,72 @@ describe('desktop task graph', () => {
     const call = vi.fn<ConnectionHandle['rpc']['call']>().mockResolvedValue(result(snapshot('north', '北楼', [original, review, revision])))
     await act(async () => { root.render(<TaskFlow connection={desktop(call).connection} sessionId="north" />) })
     expect(element.querySelector('path[data-kind="revision"]')).toBeTruthy()
-    expect(element.querySelector('path[data-kind="superseded"]')).toBeTruthy()
+    expect(element.querySelectorAll('path[data-kind]')).toHaveLength(1)
+    expect(element.querySelectorAll('.aiws-office-graph .aiws-office-node')).toHaveLength(2)
+    expect(element.textContent).not.toContain('旧草稿')
     await click('首次复核')
     const details = element.querySelector('aside')!
     expect(details.textContent).toContain('run-review')
     expect(details.textContent).toContain('受检版本 draft-v1')
     expect(details.textContent).toContain('纪要 M02')
+    await click('已撤下的任务')
+    expect(element.textContent).toContain('旧草稿')
+    expect(element.querySelectorAll('path[data-kind]')).toHaveLength(1)
+    expect(element.querySelector('.aiws-office-graph')?.textContent).not.toContain('旧草稿')
     await click('旧草稿')
     expect(element.querySelector('aside')?.textContent).toContain('run-first')
     expect(element.querySelector('aside')?.textContent).toContain('已移除的代理 · 官方 CLI')
+    await click('已撤下的任务')
+    expect(element.textContent).not.toContain('旧草稿')
     expect(call).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps zoom level across refresh and offers a viewport fit', async () => {
+    const call = vi.fn<ConnectionHandle['rpc']['call']>().mockResolvedValue(result(snapshot('north', '北楼', [
+      step('prepare', '整理材料'), step('write', '写作', ['prepare']), step('review', '复核', ['write']),
+    ])))
+    await act(async () => { root.render(<TaskFlow connection={desktop(call).connection} sessionId="north" />) })
+    const viewport = element.querySelector<HTMLElement>('.aiws-office-graph-scroll')!
+    const scale = () => element.querySelector<HTMLElement>('.aiws-office-graph')!.style.transform
+    expect(scale()).toBe('scale(1)')
+    await click('放大')
+    expect(scale()).toBe('scale(1.25)')
+    await click('刷新')
+    expect(element.textContent).toContain('125%')
+    await click('缩小')
+    expect(element.textContent).toContain('100%')
+    await click('放大')
+    await click('恢复原始大小')
+    expect(element.textContent).toContain('100%')
+    await click('适应窗口')
+    expect(element.querySelector('[aria-pressed="true"]')?.textContent).toBe('适应窗口')
+    Object.defineProperty(viewport, 'offsetHeight', { value: 200 })
+    const handle = element.querySelector('[role="separator"]')!
+    await act(async () => { handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })) })
+    expect(viewport.style.height).toBe('232px')
+    await click('刷新')
+    expect(viewport.style.height).toBe('232px')
+  })
+
+  it('orders plan changes as a newest-first timeline even when received out of order', async () => {
+    const office = snapshot('north', '北楼', [{ ...step('first', '初稿'), state: 'withdrawn' }, step('second', '修订')])
+    if (office.state !== 'bound') throw new Error('invalid fixture')
+    office.task.planRevision = 5
+    office.task.planReason = undefined
+    office.task.planHistory = [
+      { revision: 1, reason: '最早计划', stepIds: ['first'] },
+      { revision: 4, reason: '最近调整', stepIds: ['second'] },
+      { revision: 2, reason: '中间调整', stepIds: ['first', 'second'] },
+    ]
+    const call = vi.fn<ConnectionHandle['rpc']['call']>().mockResolvedValue(result(office))
+    await act(async () => { root.render(<TaskFlow connection={desktop(call).connection} sessionId="north" />) })
+    const timeline = element.querySelector('.aiws-office-plan-timeline')!
+    expect([...timeline.querySelectorAll('strong')].map(node => node.textContent))
+      .toEqual(['当前计划 v5', '计划 v4', '计划 v2', '计划 v1'])
+    expect(timeline.firstElementChild?.textContent).toBe('当前计划 v5修订')
+    expect(timeline.textContent).toContain('最近调整')
+    expect(timeline.textContent).toContain('最早计划')
+    expect(element.querySelector('.aiws-office-graph')?.textContent).not.toContain('初稿')
   })
 
   it('labels previous receipts as historical and counts only confirmed runs when a revision start is unresolved', async () => {

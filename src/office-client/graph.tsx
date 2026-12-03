@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { FlowAttempt, FlowStep, FlowTask } from './contract.ts'
 import { FileList, formatTime, protocolLabel, roleLabel, statusLabel, type OpenFile } from './presentation.tsx'
 
@@ -8,7 +8,7 @@ const COLUMN = 264
 const ROW = 151
 const GUTTER = 14
 
-type Edge = { from: string; to: string; kind: 'dependency' | 'revision' | 'superseded' }
+type Edge = { from: string; to: string; kind: 'dependency' | 'revision' }
 
 function layout(steps: FlowStep[]) {
   const byId = new Map(steps.map(step => [step.id, step]))
@@ -18,7 +18,6 @@ function layout(steps: FlowStep[]) {
       if (dependency !== step.retryOf && byId.has(dependency)) edges.push({ from: dependency, to: step.id, kind: 'dependency' })
     }
     if (step.retryOf && byId.has(step.retryOf)) edges.push({ from: step.retryOf, to: step.id, kind: 'revision' })
-    if (step.supersededBy && byId.has(step.supersededBy)) edges.push({ from: step.id, to: step.supersededBy, kind: 'superseded' })
   }
   const parents = new Map<string, string[]>()
   for (const edge of edges) parents.set(edge.to, [...(parents.get(edge.to) ?? []), edge.from])
@@ -115,51 +114,133 @@ function StepDetail({ step, task, openFile, onClose }: { step: FlowStep; task: F
   </aside>
 }
 
+export function isArchived(step: FlowStep) {
+  return step.historical || Boolean(step.supersededBy) ||
+    ['withdrawn', 'removed', 'historical', 'superseded'].includes(step.state)
+}
+
+const MIN_HEIGHT = 140
+const MAX_HEIGHT = 2000
+const MIN_ZOOM = 0.25
+const MAX_ZOOM = 2
+
+function GraphViewport({ width, height, children }: { width: number; height: number; children: ReactNode }) {
+  const viewport = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ pointer: number; y: number; height: number }>()
+  const [manualHeight, setHeight] = useState<number>()
+  const [zoom, setZoom] = useState<number | 'fit'>(1)
+  const [size, setSize] = useState({ width: 0, height: 0 })
+  useLayoutEffect(() => {
+    const node = viewport.current!
+    const measure = () => setSize({ width: node.clientWidth, height: node.clientHeight })
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+  const fit = size.width && size.height ? Math.min(1, size.width / width, size.height / height) : 1
+  const scale = zoom === 'fit' ? fit : zoom
+  const percent = Math.round(scale * 100)
+  const resize = (value: number) => setHeight(Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, value)))
+  return <div className="aiws-office-viewport">
+    <div className="aiws-office-zoom" role="group" aria-label="流程图缩放">
+      <button type="button" aria-label="缩小" disabled={scale <= MIN_ZOOM}
+        onClick={() => setZoom(Math.max(MIN_ZOOM, scale - 0.25))}>−</button>
+      <button type="button" aria-label="恢复原始大小" title="恢复至 100%" onClick={() => setZoom(1)}>
+        {percent || '<1'}%
+      </button>
+      <button type="button" aria-label="放大" disabled={scale >= MAX_ZOOM}
+        onClick={() => setZoom(Math.min(MAX_ZOOM, scale + 0.25))}>+</button>
+      <button type="button" aria-pressed={zoom === 'fit'} onClick={() => setZoom('fit')}>适应窗口</button>
+    </div>
+    <div ref={viewport} className="aiws-office-graph-scroll" role="region" tabIndex={0} aria-label="任务节点与依赖"
+      style={{ height: manualHeight ?? `min(${height}px, 430px, 52vh)` }}>
+      <div className="aiws-office-scaled" style={{ width: width * scale, height: height * scale }}>
+        <div className="aiws-office-graph" style={{ width, height, transform: `scale(${scale})` }}>{children}</div>
+      </div>
+    </div>
+    <div className="aiws-office-resize" role="separator" tabIndex={0} aria-label="调整流程图高度"
+      aria-valuemin={MIN_HEIGHT} aria-valuemax={MAX_HEIGHT} aria-valuenow={manualHeight ?? size.height}
+      title="上下拖动调整高度，双击恢复"
+      onPointerDown={event => {
+        if (event.button !== 0 || !event.isPrimary) return
+        event.currentTarget.setPointerCapture(event.pointerId)
+        drag.current = { pointer: event.pointerId, y: event.clientY, height: viewport.current!.offsetHeight }
+      }}
+      onPointerMove={event => {
+        const start = drag.current
+        if (start?.pointer === event.pointerId) resize(start.height + event.clientY - start.y)
+      }}
+      onLostPointerCapture={() => { drag.current = undefined }}
+      onDoubleClick={() => setHeight(undefined)}
+      onKeyDown={event => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+        event.preventDefault()
+        resize(viewport.current!.offsetHeight + (event.key === 'ArrowDown' ? 32 : -32))
+      }} />
+  </div>
+}
+
 export function TaskGraph({ task, openFile }: { task: FlowTask; openFile: OpenFile }) {
   const marker = useId()
   const [selection, select] = useState<string>()
+  const [expanded, setExpanded] = useState(false)
+  const { current, archived, edges, points, width, height, overpasses } = useMemo(() => {
+    const current = task.steps.filter(step => !isArchived(step))
+    return { current, archived: task.steps.filter(isArchived), ...layout(current) }
+  }, [task.steps])
   const selected = task.steps.find(step => step.id === selection)
-  const { edges, points, width, height, overpasses } = useMemo(() => layout(task.steps), [task.steps])
+  function card(step: FlowStep) {
+    const point = points.get(step.id)
+    const actual = step.attempts.findLast(attempt => attempt.agent)
+    const state = displayedState(step, task.phase)
+    return <button type="button" className="aiws-office-node" key={step.id} aria-pressed={step.id === selection}
+      data-tone={stateTone(state)}
+      style={point && { left: point.x, top: point.y, width: CARD_WIDTH, height: CARD_HEIGHT }}
+      onClick={() => select(step.id === selection ? undefined : step.id)}>
+      <span className="aiws-office-node-state">{statusLabel(state)}</span>
+      <strong title={step.title}>{step.title}</strong>
+      <span title={step.plannedAgent}>计划 {step.plannedAgent}</span>
+      {actual?.agent && <span title={actual.agent}>实际 {actual.agent}{actual.protocol && ` · ${protocolLabel(actual.protocol)}`}</span>}
+    </button>
+  }
+  const detail = selected && <StepDetail key={selected.id} step={selected} task={task} openFile={openFile} onClose={() => select(undefined)} />
   return <>
-    <div className="aiws-office-graph-scroll" role="region" tabIndex={0} aria-label="任务节点与依赖">
-      <div className="aiws-office-graph" style={{ width, height }}>
-        <svg className="aiws-office-edges" width={width} height={height} aria-hidden="true">
-          <defs><marker id={marker} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
-            <path d="M1 1 L7 4 L1 7" fill="none" stroke="context-stroke" />
-          </marker></defs>
-          {edges.map(edge => {
-            const from = points.get(edge.from)!
-            const to = points.get(edge.to)!
-            const x1 = from.x + CARD_WIDTH
-            const y1 = from.y + CARD_HEIGHT / 2
-            const x2 = to.x - 4
-            const y2 = to.y + CARD_HEIGHT / 2
-            const mid = x1 + (x2 - x1) / 2
-            const lane = overpasses.indexOf(edge)
-            const channel = GUTTER + lane * 8
-            const path = lane === -1 ? `M${x1} ${y1} C${mid} ${y1} ${mid} ${y2} ${x2} ${y2}`
-              : `M${x1} ${y1} H${x1 + 12} V${channel} H${x2 - 12} V${y2} H${x2}`
-            return <path key={`${edge.kind}/${edge.from}/${edge.to}`} data-kind={edge.kind}
-              d={path} markerEnd={`url(#${marker})`} />
-          })}
-        </svg>
-        {task.steps.map(step => {
-          const point = points.get(step.id)!
-          const actual = step.attempts.findLast(attempt => attempt.agent)
-          const state = displayedState(step, task.phase)
-          return <button type="button" className="aiws-office-node" key={step.id} aria-pressed={step.id === selection}
-            data-tone={stateTone(state)} data-history={step.historical || Boolean(step.supersededBy)}
-            style={{ left: point.x, top: point.y, width: CARD_WIDTH, height: CARD_HEIGHT }}
-            onClick={() => select(step.id === selection ? undefined : step.id)}>
-            <span className="aiws-office-node-state">{statusLabel(state)}{step.historical && state !== 'historical' && ' · 历史'}</span>
-            <strong title={step.title}>{step.title}</strong>
-            <span title={step.plannedAgent}>计划 {step.plannedAgent}</span>
-            {actual?.agent && <span title={actual.agent}>实际 {actual.agent}{actual.protocol && ` · ${protocolLabel(actual.protocol)}`}</span>}
-          </button>
+    {current.length > 0 && <GraphViewport width={width} height={height}>
+      <svg className="aiws-office-edges" width={width} height={height} aria-hidden="true">
+        <defs><marker id={marker} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+          <path d="M1 1 L7 4 L1 7" fill="none" stroke="context-stroke" />
+        </marker></defs>
+        {edges.map(edge => {
+          const from = points.get(edge.from)!
+          const to = points.get(edge.to)!
+          const x1 = from.x + CARD_WIDTH
+          const y1 = from.y + CARD_HEIGHT / 2
+          const x2 = to.x - 4
+          const y2 = to.y + CARD_HEIGHT / 2
+          const mid = x1 + (x2 - x1) / 2
+          const lane = overpasses.indexOf(edge)
+          const channel = GUTTER + lane * 8
+          const path = lane === -1 ? `M${x1} ${y1} C${mid} ${y1} ${mid} ${y2} ${x2} ${y2}`
+            : `M${x1} ${y1} H${x1 + 12} V${channel} H${x2 - 12} V${y2} H${x2}`
+          return <path key={`${edge.kind}/${edge.from}/${edge.to}`} data-kind={edge.kind}
+            d={path} markerEnd={`url(#${marker})`} />
         })}
-      </div>
-    </div>
-    {edges.some(edge => edge.kind !== 'dependency') && <p className="aiws-office-muted">实线为前置关系，虚线为返工，点线为版本替换。</p>}
-    {selected && <StepDetail key={selected.id} step={selected} task={task} openFile={openFile} onClose={() => select(undefined)} />}
+      </svg>
+      {current.map(card)}
+    </GraphViewport>}
+    {edges.some(edge => edge.kind === 'revision') && <p className="aiws-office-muted">实线为前置关系，虚线为返工。</p>}
+    {selected && !isArchived(selected) && detail}
+    {archived.length > 0 && <section className="aiws-office-archive">
+      <button type="button" aria-expanded={expanded} onClick={() => {
+        setExpanded(!expanded)
+        if (selected && isArchived(selected)) select(undefined)
+      }}>已撤下的任务 · {archived.length}</button>
+      {expanded && <>
+        <div className="aiws-office-archive-cards">{archived.map(card)}</div>
+        {selected && isArchived(selected) && detail}
+      </>}
+    </section>}
   </>
 }
