@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -48,6 +48,28 @@ describe('office worker output reports', () => {
         { key: 'actionlist', location: '行动清单.xlsx' },
         { key: 'transcript', text: '实际生成的文本' },
       ])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('registers and verifies a binary office output larger than 32 MiB', async () => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'aiws-large-output-'))
+    try {
+      const files = new OfficeFiles(root)
+      const identity = { taskId: 'JOB-123', stepId: 'build', attemptId: 'build-1' }
+      const filename = 'presentation.pptx'
+      const dispatch: Dispatch = {
+        identity, outputLocation: files.outputLocation(identity), materials: [], artifacts: [], reviewArtifacts: [],
+        step: { id: 'build', title: 'Build', instructions: 'Prepare a presentation.', executor: { kind: 'dsh' },
+          dependencies: [], materials: [], outputs: [{ key: 'slides', kind: 'file', filename }] },
+      }
+      const bytes = Buffer.alloc(32 * 1024 * 1024 + 1, 0xa5)
+      await files.prepare(dispatch)
+      await writeFile(join(dispatch.outputLocation, filename), bytes)
+      const registered = await files.register(dispatch, { key: 'slides', location: filename })
+      expect(registered.sha256).toBe(sha256(bytes))
+      expect(await files.check({ ...identity, ...registered, key: 'slides', kind: 'file', versionId: 'v1' })).toBe(true)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

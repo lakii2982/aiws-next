@@ -201,7 +201,7 @@ describe('office host intake', () => {
     expect(saved?.steps[1]?.native).toEqual({ kind: 'fast-text-review' })
   })
 
-  it('limits type-shaped writer and reviewer calls to their declared authority', async () => {
+  it('keeps input helpers for text writers and a concise report schema for reviewers', async () => {
     const writer = Object.assign(Object.create(OfficeHost.prototype), {
       native: { worker: () => ({
         work: { inputs: [] },
@@ -210,7 +210,7 @@ describe('office host intake', () => {
         } },
       }) }, files: {},
     }) as OfficeHost
-    expect(writer.workerTools(agent).map(tool => tool.name)).toEqual(['step_write', 'step_submit'])
+    expect(writer.workerTools(agent).map(tool => tool.name)).toEqual(['step_inputs', 'step_read', 'step_write', 'step_submit'])
 
     const report = vi.fn()
     const reviewer = Object.assign(Object.create(OfficeHost.prototype), {
@@ -334,6 +334,63 @@ describe('office host intake', () => {
       { source: 'path', name: '原始 纪要.txt', reference: '/fixtures/原始 纪要.txt' },
       { source: 'path', name: '上周表.csv', reference: '/fixtures/上周表.csv' },
     ])
+  })
+
+  it('stages a task-scoped local path without requiring a second verbatim mention', async () => {
+    const fixture = hostFixture(human('turn-1', '请在Example Alpha按客户需求表制作报价说明。'))
+    await fixture.execute('work_open', { project: 'Example Alpha' })
+    await fixture.execute('work_materials', { jid: firstTask.jid, reason: '客户需求表', items: [{
+      name: '客户需求表 12月.xlsx', source: 'path', reference: '/Users/example/Documents/客户资料/客户需求表 12月.xlsx',
+    }] })
+    expect(fixture.materials.receive).toHaveBeenLastCalledWith(expect.objectContaining({
+      source: 'path', reference: '/Users/example/Documents/客户资料/客户需求表 12月.xlsx',
+    }), firstProject.id)
+  })
+
+  it('keeps a whole batch of attachments and lets DSH produce and review Office files', async () => {
+    const refs = Array.from({ length: 35 }, (_, index) => 'attachment-' + index)
+    const f = hostFixture(human('one', '请在Example Alpha汇总资料、查询飞书并独立复核。', ...refs))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    const materials = f.tasks.get(firstTask.jid)!.materials
+    expect(materials.map(item => item.reference)).toEqual(refs)
+    const outputs = refs.map((_, index) => ({ kind: 'file', key: 'sheet' + index, filename: index + '.xlsx' }))
+    const review = outputs.map(({ key }) => ({ stepId: 'fetch', key }))
+    const executor = { kind: 'dsh' }
+    await f.execute('work_plan', { jid: firstTask.jid, revision: 1, reason: '按来源核对工作簿', steps: [
+      { id: 'fetch', title: '取数', instructions: '用飞书技能取数并制作工作簿', executor,
+        dependencies: [], materials: materials.map(item => item.id), outputs },
+      { id: 'check', title: '复核', instructions: '核对原件', executor, dependencies: ['fetch'], materials: [], outputs: [], review },
+    ], delivery: { mode: 'formal', outputs: review } })
+    expect(f.savePlan.mock.lastCall?.[2].steps[1]?.review).toEqual(review)
+  })
+
+  it('lets the controller register a project source it located by tool', async () => {
+    const f = hostFixture(human('one', '请在Example Alpha整理上周会议纪要。'))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    const source = { source: 'project', name: '纪要.docx', reference: '资料/周会/纪要.docx' }
+    await f.execute('work_materials', { jid: firstTask.jid, items: [source], reason: '已检索到上周原件' })
+    expect(f.materials.receive).toHaveBeenCalledWith(expect.objectContaining(source), firstProject.id)
+  })
+
+  it('does not report a plain text placeholder as a completed workbook', async () => {
+    const host = Object.assign(Object.create(OfficeHost.prototype), {
+      native: { worker: () => ({ dispatch: { step: { outputs: [{ key: 'book', kind: 'file', filename: '明细.xlsx' }] } } }) },
+    }) as OfficeHost
+    const write = host.workerTools(agent).find(tool => tool.name === 'step_write')!
+    await expect(write.execute({ key: 'book', text: '表格内容', finish: true }, new AbortController().signal))
+      .rejects.toThrow('outputs/明细.xlsx')
+  })
+
+  it('points the worker to the actual file when a text preview cannot represent it', async () => {
+    const bytes = Buffer.from([0x50, 0x4b, 0, 0xff])
+    const path = 'inputs/1/清单.xlsx'
+    const host = Object.assign(Object.create(OfficeHost.prototype), {
+      native: { worker: () => ({ work: { inputs: [{ path }] } }) }, files: { workerInput: async () => bytes },
+    }) as OfficeHost
+    const read = host.workerTools(agent).find(tool => tool.name === 'step_read')!
+    await expect(read.execute({ path }, new AbortController().signal)).resolves.toMatchObject({
+      path, byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), hint: expect.stringContaining('命令'),
+    })
   })
 
   it('keeps exact human requirements on formal review through executor reassignment', async () => {

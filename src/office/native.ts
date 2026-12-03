@@ -84,7 +84,7 @@ export class NativeOffice {
         startedAt: new Date().toISOString(), canCancel: true,
       }
       this.running.set(id, { ...allocation, actual, handle })
-      let prompt = work.prompt + '\n用 step_inputs 和 step_read 读取文本材料。需要约定的文本文件时，用 step_write 保存并用 step_submit 提交。'
+      let prompt = work.prompt + '\nstep_inputs 和 step_read 可快速查看固定输入。按需使用宿主工具处理其他资料和二进制文件。用 step_write 或文件工具保存成果，最后调用 step_submit 提交结果。'
       if (isFastTextWrite(dispatch)) {
         prompt = [
           dispatch.step.instructions,
@@ -108,7 +108,7 @@ export class NativeOffice {
                 utf8Bom: bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) }),
             ].join('\n')
           } catch {
-            prompt = '受检原件不是有效 UTF-8 文本。用 step_read 取得实际错误，再用 step_submit 提交 missing 及实际依据。'
+            prompt = '受检原件不是有效 UTF-8 文本。请用文件工具检查实际内容和编码，按要求提交有依据的复核结论。'
           }
         }
       }

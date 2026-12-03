@@ -1,7 +1,7 @@
-import { ContextFormed, MessageId } from "@deepseek-ai/dsh-llm";
 import { TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import s from "@deepseek-ai/schemastery";
 import { z } from "zod";
+import { ContextFormed, MessageId } from "@deepseek-ai/dsh-llm";
 import { Context } from "@deepseek-ai/cordis";
 import { Session, SessionId, UserMessage } from "@deepseek-ai/dsh-session";
 import { Agent } from "@deepseek-ai/dsh-agent";
@@ -666,6 +666,7 @@ declare class OfficeHost {
   private materialId;
   private inSession;
   private open;
+  private receiveMaterials;
   private addMaterials;
   private describe;
   private track;
@@ -696,15 +697,12 @@ declare const Config: s<Schemastery.ObjectS<NoInfer<{
   launcher: s<string, string, "plain">;
   bridgeServer: s<string, string, "plain">;
   materialRoots: s<string[], string[], "plain">;
-  role: s<"controller" | "worker", "controller" | "worker", "plain">;
 }>>, Schemastery.ObjectT<NoInfer<{
   workspaceRoot: s<string, string, "plain">;
   launcher: s<string, string, "plain">;
   bridgeServer: s<string, string, "plain">;
   materialRoots: s<string[], string[], "plain">;
-  role: s<"controller" | "worker", "controller" | "worker", "plain">;
 }>>, "plain">;
-type Role = 'controller' | 'worker';
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
     'aiws-office/not-controller': Record<string, never>;
@@ -736,8 +734,6 @@ declare class OfficeRemote extends TypertRemoteService {
   private agentId;
   private assertController;
 }
-declare function apply(ctx: Context, config?: OfficeConfig & {
-  role?: Role;
-}): void;
+declare function apply(ctx: Context, config?: OfficeConfig): void;
 //#endregion
 export { Config, apply, inject, name, presets };

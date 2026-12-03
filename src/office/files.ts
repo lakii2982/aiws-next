@@ -1,16 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, lstat, mkdir, open, realpath, unlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { ActualRun, Dispatch, OfficeArtifact, OfficeArtifacts, RunIdentity, RunOutput } from './engine.ts'
-
-const maxFileBytes = 32 * 1024 * 1024
 
 export const sha256 = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex')
 
 export function contained(root: string, path: string) {
   const child = relative(root, path)
-  return child !== '' && !isAbsolute(child) && !/^\.\.(?:\/|$)/u.test(child)
+  return child !== '' && !isAbsolute(child) && child !== '..' && !child.startsWith('..' + sep)
 }
 
 export function leaf(name: string) {
@@ -26,16 +24,10 @@ export async function readRegularFile(path: string, root?: string): Promise<Buff
   const handle = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const before = await handle.stat()
-    if (!before.isFile() || before.nlink !== 1 || before.size > maxFileBytes) throw new Error('文件必须为普通文件且不超过 32 MB')
-    const bytes = Buffer.alloc(before.size)
-    let offset = 0
-    while (offset < bytes.length) {
-      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset)
-      if (!bytesRead) break
-      offset += bytesRead
-    }
+    if (!before.isFile() || before.nlink !== 1) throw new Error('需要普通文件')
+    const bytes = await handle.readFile()
     const after = await handle.stat()
-    if (offset !== bytes.length || before.size !== after.size || before.mtimeMs !== after.mtimeMs
+    if (bytes.length !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs
       || before.ctimeMs !== after.ctimeMs || await realpath(path) !== canonical) throw new Error('文件读取期间发生变化')
     return bytes
   } finally {
@@ -143,10 +135,10 @@ export class OfficeFiles implements OfficeArtifacts {
     }
     const trustedRequirements = dispatch.step.trustedReviewRequirements
     const instructions = [
-      '完成以下单个办公步骤。输入只来自列出的文件。把业务结果写到约定的输出，进展摘要只报告完成情况和待确认项。',
+      '完成以下单个办公步骤。清单列出已固定的版本。按用户要求主动用现有技能、文件工具、命令和已连接的服务获取所需资料。飞书可用 lark-cli 的已有登录，优先自行取数并核对范围和分页。把业务结果写到约定的输出，进展摘要只报告完成情况和待确认项。',
       dispatch.step.instructions,
       ...(dispatch.reviewArtifacts.length && trustedRequirements?.trim() ? [
-        '以下是宿主从本任务真人消息固定的验收要求，按消息顺序排列。在现有输入范围内复核时，如步骤指令与真人要求冲突，以最近一条适用于本轮交付阶段的真人要求为准。',
+        '以下是宿主从本任务真人消息固定的验收要求，按消息顺序排列。如步骤指令与真人要求冲突，以最近一条适用于本轮交付阶段的真人要求为准。',
         '初稿阶段的临时值和例外仅在初稿范围内生效。正式复核按最新正式要求判断。若候选保留已经失效的占位，应给出 revise 及据实可查的问题；要求仍不明确或材料不足时给出 missing。',
         JSON.stringify({ trustedReviewRequirements: trustedRequirements }),
       ] : []),
@@ -172,7 +164,7 @@ export class OfficeFiles implements OfficeArtifacts {
     let bytes: Buffer
     let filename: string
     if (spec.kind === 'text') {
-      if (typeof output.text !== 'string' || Buffer.byteLength(output.text) > maxFileBytes) throw new Error('文本结果不可用')
+      if (typeof output.text !== 'string') throw new Error('文本结果不可用')
       bytes = Buffer.from(output.text)
       filename = leaf(spec.filename || spec.key + '.txt')
     } else {
@@ -197,7 +189,7 @@ export class OfficeFiles implements OfficeArtifacts {
   }
 
   async workerInput(work: WorkPackage, path: string) {
-    if (!work.inputs.some(input => input.path === path)) throw new Error('仅可读取本步骤列出的输入')
+    if (!work.inputs.some(input => input.path === path)) throw new Error('该路径不在固定输入清单中，请用文件工具或命令直接读取。')
     return readRegularFile(join(work.cwd, path), join(work.cwd, 'inputs'))
   }
 
