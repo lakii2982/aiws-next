@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -95,6 +95,33 @@ class TestCore implements CoreTransport {
 }
 
 describe('Core office adapter', () => {
+  it('reads the exact session and latest locally committed graph for the flow view, including pre-plan tasks', async () => {
+    const workspace = await fixture()
+    const sessions = join(workspace, '.workspace', 'sessions')
+    const jobs = join(workspace, '.workspace', 'jobs', jid)
+    await Promise.all([mkdir(sessions, { recursive: true }), mkdir(jobs, { recursive: true })])
+    const binding = { schema_version: 1, session_id: opened.sessionId, jid, project_ids: [project.project_id] }
+    const bindingFile = join(sessions, sha256(opened.sessionId) + '.json')
+    await writeFile(bindingFile, JSON.stringify(binding))
+    const job = { schema_version: 1, job_id: jid, revision: 1, title: work.title,
+      scope: { project_ids: [project.project_id] } }
+    const path = join(jobs, 'job.json')
+    await writeFile(path, JSON.stringify(job))
+    const core = new CoreOffice<typeof state>({ workspace, launcher: join(workspace, 'missing') })
+    try {
+      await expect(core.flowSession(opened.sessionId)).resolves.toMatchObject({ ...work, legacy: false, state: undefined })
+      const latest = { ...state, revision: 2 }
+      await writeFile(path, JSON.stringify({ ...job, revision: 3, orchestration: { jid,
+        events: [{ type: 'aiws-next-office-state-v1', state: latest }] } }))
+      await expect(core.flowSession(opened.sessionId)).resolves.toMatchObject({ ...work, legacy: false, state: latest })
+      await expect(core.flowSession(opened.sessionId, true)).rejects.toMatchObject({ code: 'ENTRY_UNAVAILABLE' })
+      await writeFile(bindingFile, JSON.stringify({ ...binding, session_id: 'different-session' }))
+      await expect(core.flowSession(opened.sessionId)).rejects.toMatchObject({ code: 'ENTRY_UNAVAILABLE' })
+      await writeFile(bindingFile, JSON.stringify({ ...binding, project_ids: [alternative.project_id] }))
+      await expect(core.flowSession(opened.sessionId)).rejects.toMatchObject({ code: 'ENTRY_UNAVAILABLE' })
+    } finally { core.close() }
+  })
+
   it('keeps candidate discovery read-only and recovers a compact receipt and a lost binding', async () => {
     const transport = new TestCore()
     const core = new CoreOffice({ transport, workspace: await fixture() })

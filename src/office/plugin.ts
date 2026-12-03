@@ -44,8 +44,12 @@ const controllerInstructions = [
 ].join('\n')
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface RemoteErrorDetailsMap {
+    'aiws-office/not-controller': Record<string, never>
+    'aiws-office/setup': Record<string, never>
+  }
   interface TypertRemoteMap {
-    'aiwsOffice/snapshot': (sessionId: SessionId) => Promise<TaskSnapshot>
+    'aiwsOffice/snapshot': (sessionId: SessionId, fresh?: boolean) => Promise<TaskSnapshot>
     'aiwsOffice/listAgents': () => Promise<OfficeAgent[]>
     'aiwsOffice/setAgent': (id: string, enabled: boolean) => Promise<boolean>
     'aiwsOffice/probeAgent': (id: string) => Promise<boolean>
@@ -63,9 +67,13 @@ class OfficeRemote extends TypertRemoteService {
     for (const initialize of remoteInitializers) initialize.call(this)
   }
 
-  async snapshot(sessionId: SessionId, signal: AbortSignal): Promise<TaskSnapshot> {
+  async snapshot(sessionId: SessionId, fresh: boolean | undefined, signal: AbortSignal): Promise<TaskSnapshot> {
+    if (fresh !== undefined && typeof fresh !== 'boolean') throw new RemoteError('gateway/bad-request', '刷新选项无效', {})
     await this.assertController(sessionId, signal)
-    return (await this.host()).snapshot(sessionId)
+    const host = await this.host().catch((error: unknown) => {
+      throw new RemoteError('aiws-office/setup', error instanceof Error ? error.message : '无法加载 AI Workspace 配置。', {})
+    })
+    return host.snapshot(sessionId, fresh)
   }
 
   async listAgents() {
@@ -118,7 +126,7 @@ class OfficeRemote extends TypertRemoteService {
           && (selected === undefined ? saved.header.agentPreset : selected) === controllerPreset) return
       }
     }
-    throw new RemoteError('gateway/bad-request', '流程图只在工作主控会话中可用', {})
+    throw new RemoteError('aiws-office/not-controller', '流程图只在工作主控会话中可用', {})
   }
 }
 

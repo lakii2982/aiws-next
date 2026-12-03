@@ -121,7 +121,7 @@ describe('desktop task graph', () => {
     await click('刷新')
     expect(call.mock.calls.map(([channel, method, args]) => [channel, method, args])).toEqual([
       ['/api', 'aiwsOffice/snapshot', { args: { sessionId: 'north' } }],
-      ['/api', 'aiwsOffice/snapshot', { args: { sessionId: 'north' } }],
+      ['/api', 'aiwsOffice/snapshot', { args: { sessionId: 'north', fresh: true } }],
     ])
   })
 

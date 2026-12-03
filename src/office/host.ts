@@ -861,16 +861,18 @@ export class OfficeHost {
     return stored
   }
 
-  async snapshot(sessionId: string): Promise<TaskSnapshot> {
+  async snapshot(sessionId: string, fresh = false): Promise<TaskSnapshot> {
     const local = await this.ledger.session(sessionId)
     if (local.pending) return { sessionId, state: 'awaiting-project', message: '请在主对话确认项目。', projects: local.pending.projects,
       materials: local.pending.materials.map(input => toMaterial(input)) }
-    const bound = await this.core.session(sessionId)
+    const bound = await this.core.flowSession(sessionId, fresh)
     if (!bound) return { sessionId, state: 'unbound' }
-    const task = await this.core.load(bound.jid)
-    if (!task) return { sessionId, state: 'unsupported', message: '历史任务 ' + bound.jid + ' 仍可在 AI Workspace Core 查询。' }
-    if (task.projectId !== bound.projectId) throw new Error('会话任务归属不一致。')
-    return { sessionId, state: 'bound', task: projectTask(task, bound.title) }
+    if (bound.state) return { sessionId, state: 'bound', task: projectTask(bound.state, bound.title) }
+    if (bound.legacy) return { sessionId, state: 'unsupported', message: '历史任务 ' + bound.jid + ' 仍可在 AI Workspace Core 查询。' }
+    return { sessionId, state: 'bound', task: {
+      id: bound.jid, title: bound.title, projectId: bound.projectId, revision: 0, phase: 'awaiting-plan',
+      planHistory: [], materials: [], steps: [], deliveries: [],
+    } }
   }
 
   async openFile(sessionId: string, id: string, signal: AbortSignal) {
