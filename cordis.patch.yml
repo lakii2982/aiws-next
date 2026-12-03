@@ -6,24 +6,61 @@
       config:
         id: aiws-next-work-controller
         name: AI Workspace 工作主控
-        description: 交办、查看计划、跟进执行并领取本地成果。
+        description: 查询资料、处理交办、调度子代理并交付成果。
         order: 92
         plugins:
           - id: ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
-          - id: office-tools
-            name: aiws-next
+          - &tool-bash
+            id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - &tool-pwsh
+            id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - &tool-fs
+            id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
             config:
-              role: controller
+              applyPatch: false
+          - &tool-fs-search
+            id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - &tool-jobs
+            id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - &skill-filesystem
+            id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - &tool-skill
+            id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - &tool-web
+            id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - &tool-office
+            id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'
     - id: aiws-next-step
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: aiws-next-work-step
         name: AI Workspace 步骤执行者
-        description: 读取指派输入并提交单步成果或独立复核结论。
+        description: 主动取数、处理文件、制作成果或独立复核。
         order: 93
         plugins:
-          - id: office-tools
-            name: aiws-next
-            config:
-              role: worker
+          - *tool-bash
+          - *tool-pwsh
+          - *tool-fs
+          - *tool-fs-search
+          - *tool-jobs
+          - *skill-filesystem
+          - *tool-skill
+          - *tool-web
+          - *tool-office

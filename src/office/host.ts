@@ -5,6 +5,7 @@ import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-tool-present/types'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { SessionId, UserMessage } from '@deepseek-ai/dsh-session'
+import { isUtf8 } from 'node:buffer'
 import { mkdir, realpath } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
 import { homedir } from 'node:os'
@@ -31,21 +32,16 @@ const inputRef = ref.extend({ versionId: z.string().regex(/^[a-f0-9]{64}$/u).opt
 const step = z.object({
   id: key, title: short, instructions: instruction,
   executor: z.object({ kind: z.enum(['dsh', 'bridge']), agentId: key.optional() }).strict(),
-  dependencies: z.array(key).max(30), materials: z.array(key).max(30),
-  outputs: z.array(z.object({ key, kind: z.enum(['file', 'text']), filename: name.optional() }).strict()).max(20),
-  inputs: z.array(inputRef).max(30).optional(), review: z.array(inputRef).max(30).optional(),
+  dependencies: z.array(key), materials: z.array(key),
+  outputs: z.array(z.object({ key, kind: z.enum(['file', 'text']), filename: name.optional() }).strict()),
+  inputs: z.array(inputRef).optional(), review: z.array(inputRef).optional(),
   when: z.object({ stepId: key, verdict: z.enum(['pass', 'revise', 'missing']) }).strict().optional(),
 }).strict()
 const plan = z.object({
-  jid: jidSchema, revision, reason: short, steps: z.array(step).max(40).optional(),
-  delivery: z.object({ mode: z.enum(['draft', 'formal']), outputs: z.array(ref).min(1).max(20) }).strict().optional(),
+  jid: jidSchema, revision, reason: short, steps: z.array(step).optional(),
+  delivery: z.object({ mode: z.enum(['draft', 'formal']), outputs: z.array(ref).min(1) }).strict().optional(),
 }).strict()
-const textFormats = new Set(['.txt', '.md', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml'])
-function nativeCompatible(filename: string) {
-  const extension = extname(filename).toLowerCase()
-  return !extension || textFormats.has(extension)
-}
-
+const textFileExtensions = new Set(['', '.txt', '.md', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.html', '.htm', '.svg'])
 const material = z.object({
   source: z.enum(['attachment', 'path', 'project']),
   name, reference: z.string().trim().max(1000), replace: key.optional(),
@@ -271,7 +267,8 @@ export class OfficeHost {
     const core = new CoreOffice({ workspace: canonical, launcher })
     const ledger = new OfficeLedger(join(location, 'admission'))
     const files = new OfficeFiles(location)
-    const roots = [...(config.materialRoots ?? []), canonical, join(homedir(), 'Downloads'), join(homedir(), 'Desktop')]
+    const roots = [...(config.materialRoots ?? []), canonical,
+      join(homedir(), 'Desktop'), join(homedir(), 'Documents'), join(homedir(), 'Downloads')]
     const store = new OfficeMaterials({ root: join(location, 'materials'), core, allowedRoots: roots,
       attachments: reference => OfficeHost.readAttachment(ctx, ledger, reference) })
     const bridge = new OfficeBridge(files, { read: () => ledger.settings(), update: change => ledger.editSettings(change) }, config.bridgeServer)
@@ -301,7 +298,7 @@ export class OfficeHost {
     if (!store) return
     const human = (await ledger.session(ref.sessionId)).messages.find(message => message.id === ref.messageId)
     const item = human?.attachments.find(item => item.attachment.attachmentId === ref.attachmentId)
-    if (!item || item.attachment.bytes > 32 * 1024 * 1024) return
+    if (!item) return
     if (item.type === 'image') return (await store.readImage(item.attachment)).data
     const chunks: Uint8Array[] = []
     let count = 0
@@ -500,7 +497,7 @@ export class OfficeHost {
       const path = match[1] ?? match[2] ?? match[3] ?? match[4]!
       materials.push({ id: this.materialId('path', path), name: basename(path), source: 'path', reference: path })
     }
-    return [...new Map(materials.map(input => [input.id, input])).values()].slice(0, 20)
+    return [...new Map(materials.map(input => [input.id, input])).values()]
   }
 
   private materialId(source: string, key: string) { return 'm' + sha256(source + '\0' + key).slice(0, 22) }
@@ -581,7 +578,7 @@ export class OfficeHost {
     const planRestriction = pending?.planOnly ?? planOnly(original.text)
     if (!originTask) {
       const candidates = pending?.projects.length ? pending.projects : targetProject ? [] : rankProjects(await this.core.projects(), original)
-      const materials = pending?.materials ?? await Promise.all(attached.map(input => this.materials.receive(input)))
+      const materials = pending?.materials ?? await this.receiveMaterials(attached)
       const intake: PendingIntake = { message: original, requestId, projects: candidates, materials,
         planOnly: planRestriction, projectOffset: pending?.projectOffset, selectedProject: targetProject }
       await this.ledger.editSession(agent.id, state => {
@@ -611,11 +608,8 @@ export class OfficeHost {
       const staged = (await this.ledger.session(agent.id)).pending
       const pinned = new Map(staged?.requestId === requestId ? staged.materials.filter(input => input.status === 'available')
         .map(input => [input.id, input]) : [])
-      const materials = await Promise.all([...new Map(incoming.map(input => [input.id, input])).values()].map(async input => {
-        const previous = pinned.get(input.id)
-        if (previous?.reference === input.reference && await this.materials.verify(previous)) return previous
-        return this.materials.receive(input, opened.task.projectId)
-      }))
+      const unique = [...new Map(incoming.map(input => [input.id, input])).values()]
+      const materials = await this.receiveMaterials(unique, opened.task.projectId, pinned)
       task = await this.engine.create({
         id: opened.task.jid, projectId: opened.task.projectId, sessionId: agent.id, requestId,
         intent: original.text.trim() || '处理对话附件', planOnly: planRestriction, materials,
@@ -631,8 +625,22 @@ export class OfficeHost {
     return this.describe(task, opened.task)
   }
 
+  private async receiveMaterials(inputs: MaterialInput[], project?: string, pinned?: Map<string, OfficeMaterial>) {
+    // Limit simultaneous file buffers, not the number of materials in a task.
+    const received: OfficeMaterial[] = []
+    for (let i = 0; i < inputs.length; i += 4) {
+      const batch = await Promise.all(inputs.slice(i, i + 4).map(async input => {
+        const previous = pinned?.get(input.id)
+        if (previous?.reference === input.reference && await this.materials.verify(previous)) return previous
+        return this.materials.receive(input, project)
+      }))
+      received.push(...batch)
+    }
+    return received
+  }
+
   private async addMaterials(jid: string, inputs: MaterialInput[], project: string, reason: string) {
-    const materials = await Promise.all(inputs.map(input => this.materials.receive(input, project)))
+    const materials = await this.receiveMaterials(inputs, project)
     return this.mutate(jid, task => this.engine.receiveMaterials(jid, task.revision, materials, reason))
   }
 
@@ -894,29 +902,31 @@ export class OfficeHost {
     const fastReviewer = Boolean(assignment.dispatch && isFastTextReview(assignment.dispatch, assignment.work))
     const entries: ToolSpec[] = [
       tool('step_inputs', '读取本步骤已固定的输入清单。', z.object({}).strict(), () => assignment.work.inputs),
-      tool('step_read', '读取本步骤清单中的文本文件，返回正文、实际字节数、SHA-256 和 UTF-8 BOM 状态。', z.object({ path: name }).strict(), async args => {
-        const bytes = await this.files.workerInput(assignment.work, args.path)
-        if (bytes.length > 120_000 || bytes.includes(0)) throw new Error('该文件需要能处理二进制或大文件的本地代理。')
+      tool('step_read', '快速查看已固定输入。文本返回正文，大文件和二进制返回路径与摘要，可再用文件工具或命令处理。', z.object({ path: z.string().min(1) }).strict(), async args => {
+        const preview = await this.files.workerInputPreview(assignment.work, args.path)
+        const metadata = { byteLength: preview.byteLength, sha256: preview.sha256 }
+        if (!preview.bytes || preview.bytes.includes(0) || !isUtf8(preview.bytes)) {
+          return { ...metadata, path: args.path, hint: '请在当前工作目录用文件工具或命令分段读取或解析原件。' }
+        }
         return {
-          text: new TextDecoder('utf-8', { fatal: true }).decode(bytes),
-          byteLength: bytes.byteLength, sha256: sha256(bytes),
-          utf8Bom: bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
+          text: new TextDecoder().decode(preview.bytes), ...metadata,
+          utf8Bom: preview.bytes[0] === 0xef && preview.bytes[1] === 0xbb && preview.bytes[2] === 0xbf,
         }
       }),
-      tool('step_write', '在步骤输出目录写入已经约定的 UTF-8 文本文件。', z.object({
+      tool('step_write', '写入约定的 UTF-8 文本文件。Office、PDF 等请用相应工具生成到 outputs/ 后用 step_submit 提交。', z.object({
         key, text: z.string().max(100_000), finish: z.boolean().optional(),
       }).strict(), async args => {
         const output = assignment.dispatch.step.outputs.find(spec => spec.key === args.key)
-        if (output?.kind !== 'file' || !output.filename || !nativeCompatible(output.filename)) {
+        if (output?.kind !== 'file' || !output.filename) {
           throw new Error('此步骤没有约定该文本文件。')
         }
-        if (args.finish && (!fastWriter || assignment.dispatch.step.outputs.length !== 1)) {
-          throw new Error('只有单个类型化文本输出可以在写入时结束步骤。')
-        }
         const filename = leaf(output.filename)
+        if (!textFileExtensions.has(extname(filename).toLowerCase())) {
+          throw new Error(`step_write 只能保存 UTF-8 文本。请用文件工具或命令生成 outputs/${filename}，再用 step_submit 提交。`)
+        }
         const bytes = Buffer.from(args.text)
         await pinFile(join(assignment.dispatch.outputLocation, filename), bytes)
-        if (fastWriter || args.finish) {
+        if (fastWriter || (args.finish && assignment.dispatch.step.outputs.length === 1 && !assignment.dispatch.reviewArtifacts.length)) {
           const stored = await readRegularFile(join(assignment.dispatch.outputLocation, filename), assignment.dispatch.outputLocation)
           if (!stored.equals(bytes)) throw new Error('写后回读与提交的字节不同。')
           await this.files.workerReport(assignment.dispatch, {
@@ -932,12 +942,11 @@ export class OfficeHost {
         return { recorded: true }
       }),
     ]
-    if (fastWriter) return entries.filter(entry => entry.name === 'step_write' || entry.name === 'step_submit')
     if (fastReviewer) {
       const input = assignment.work.inputs[0]!
       const read = entries.find(entry => entry.name === 'step_read')!
       const review = workerReport.shape.review.unwrap().extend({
-        evidence: z.array(z.string().min(1).max(1200)).min(1).max(30),
+        evidence: z.array(z.string().min(1).max(1200)).min(1),
       })
       return [
         tool('step_read', '从磁盘重新打开唯一受检文件并读取实际字节。', z.object({ path: z.literal(input.path).optional() }).strict(),
@@ -1001,8 +1010,8 @@ export class OfficeHost {
       tool('work_status', '查看本会话绑定任务的材料元数据、计划、实际运行、独立复核与交付回执。', z.object({ jid: jidSchema }).strict(),
         async ({ jid }) => this.describe(await this.scoped(agent, jid))),
       tool('work_agents', '查看当前可派工的本地代理和协议。', z.object({}).strict(), () => this.bridge.list()),
-      tool('work_materials', '登记真人明确引用的材料。用 replace 传被真人授权替换的旧材料 ID。', z.object({
-        jid: jidSchema, items: z.array(material).min(1).max(20), reason: short,
+      tool('work_materials', '登记当前任务使用的材料。路径材料可直接提供允许目录内的绝对路径。用 replace 传被真人授权替换的旧材料 ID。', z.object({
+        jid: jidSchema, items: z.array(material).min(1), reason: short,
       }).strict(), async ({ jid, items, reason }) => {
         const task = await this.scoped(agent, jid)
         const { latest, log } = await this.human(agent)
@@ -1024,20 +1033,12 @@ export class OfficeHost {
             if (selected.size > 1) throw new Error('本会话有多份同名附件，请指定接收记录中的附件标识。')
             return { ...source, id: item.replace ?? source.id }
           }
-          const mentions = [latest.text, original.text, ...(latest.answers ?? []).flatMap(a => a.values)]
-          const cited = item.source === 'path'
-            ? candidates.some(input => input.source === 'path' && input.reference === item.reference)
-            : item.reference.trim() && mentions.some(text => text.includes(item.reference))
-          let reference = cited ? item.reference : ''
-          if (item.source === 'project' && mentions.some(text => text.includes(item.name))) {
-            // A precise display name can resolve to one scoped project locator.
-            // The locator and content still go through Core for verification.
-            if (!reference.includes('/')) {
-              const choices = (await this.core.projectSources(task.projectId, item.name))
-                .filter(candidate => candidate.name.normalize('NFC') === item.name.normalize('NFC'))
-              if (choices.length > 1) throw new Error('项目内有多份同名资料，请指定其中一个位置。' + choices.map(choice => choice.path).join('、'))
-              if (choices.length === 1) reference = choices[0]!.path
-            }
+          let reference = item.reference
+          if (item.source === 'project' && !reference.includes('/')) {
+            const choices = (await this.core.projectSources(task.projectId, item.name))
+              .filter(candidate => candidate.name.normalize('NFC') === item.name.normalize('NFC'))
+            if (choices.length > 1) throw new Error('项目内有多份同名资料，请指定其中一个位置。' + choices.map(choice => choice.path).join('、'))
+            if (choices.length === 1) reference = choices[0]!.path
           }
           const input: MaterialInput = { source: item.source, name: item.name, reference,
             id: item.replace ?? this.materialId(item.source, item.reference || item.name) }
@@ -1077,22 +1078,7 @@ export class OfficeHost {
           const trusted = current?.find(previous => previous.id === step.id && previous.native && sameTrustedStep(previous, step))
           return trusted ? { ...step, native: trusted.native } : step
         })
-        const plannedSteps = steps
-        for (const planned of steps.filter(step => step.executor.kind === 'dsh')) {
-          const inputs = [...(planned.inputs ?? []), ...(planned.review ?? [])]
-          const outputs = [...planned.outputs, ...inputs.flatMap(input => {
-            if (!input.versionId) {
-              return plannedSteps.find(candidate => candidate.id === input.stepId)?.outputs.filter(output => output.key === input.key) ?? []
-            }
-            return task.steps.filter(candidate => candidate.spec.id === input.stepId).flatMap(candidate => candidate.attempts.flatMap(attempt =>
-              attempt.artifacts.filter(artifact => artifact.versionId === input.versionId && artifact.key === input.key)
-                .map(artifact => ({ key: artifact.key, kind: artifact.kind, filename: basename(artifact.location) }))))
-          })]
-          if (outputs.some(output => output.kind === 'file' && (!output.filename || !nativeCompatible(output.filename)))) {
-            throw new Error(`步骤「${planned.title}」涉及二进制文件。请选择具备对应工具的本地代理，保留此步骤在计划中的实际依赖。`)
-          }
-        }
-        const modified = await this.engine.savePlan(args.jid, args.revision, { steps: plannedSteps, reason: args.reason, delivery: args.delivery })
+        const modified = await this.engine.savePlan(args.jid, args.revision, { steps, reason: args.reason, delivery: args.delivery })
         this.track(agent, args.jid)
         return this.describe(modified)
       }),

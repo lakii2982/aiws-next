@@ -39,7 +39,13 @@ dsh plugin --profile desktop add "git+https://github.com/lakii2982/aiws-next#COM
 
 安装包通过 `dsh.bundle.patch` 注册「AI Workspace 工作主控」和步骤执行者。新建工作主控会话即可交办。Core 保存项目、任务修订及交付记录。[AI Workspace Core](https://github.com/lakii2982/ai-workspace)
 
-DSH 原生子代理可直接制作与复核。本地 CLI 派工另需兼容的 Agent Bridge。可通过 `bridgeServer` 或 `AIWS_AGENT_BRIDGE_SERVER` 指定其可执行的 `bridge.mjs`，已有安装也支持旧版 Codex 插件缓存入口。Agent Bridge 由操作者单独安装。当前本地代理文件隔离使用 macOS 的 `sandbox-exec`。按需设置 `materialRoots`，指定可被用户明确引用的本地资料目录。
+主控和 DSH 子代理都能用终端、文件、搜索、技能、网页和 Office 工具，也能调用宿主提供的 MCP 工具。简单查询由主控直接处理。分派给子代理的步骤可按交办范围主动取数、制作和复核文件。例如，已安装并登录飞书 CLI 时，执行者可用飞书技能和 `lark-cli` 直接查表。具体可用范围由 DSH 会话、当前登录账号和数据源权限决定。
+
+需要固定版本的材料可用 `work_materials` 登记。默认支持工作区、桌面、文稿和下载目录，可通过 `materialRoots` 添加目录。步骤以 `inputs/` 中的副本为版本依据，使用文件工具制作的成果写入 `outputs/`，再由 `step_submit` 登记。正式交付保留独立复核和文件版本核对。
+
+本地 CLI 派工另需安装 Agent Bridge。可通过 `bridgeServer` 或 `AIWS_AGENT_BRIDGE_SERVER` 指定 `bridge.mjs`，已有安装也支持旧版 Codex 插件缓存入口。插件沿用本机环境，按每次派工分开保存工作目录和运行记录。连接检查供排查使用，旧检查失败不会阻止新派工。
+
+**本地代理的权限由 Agent Bridge 和 CLI 决定。** 插件已移除额外的 macOS 文件沙箱。部分 Bridge 适配器会自动批准操作，执行者可能访问任务目录以外的文件和已登录服务。请在设置中只启用你信任的本地代理。
 
 ## 独立开发与发行
 
