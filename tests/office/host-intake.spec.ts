@@ -1,10 +1,13 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { OfficeHost } from '../../src/office/host.ts'
-import { fastTextReviewPrefix, fastTextWritePrefix, isFastTextReview, isFastTextWrite } from '../../src/office/files.ts'
+import { fastTextReviewPrefix, fastTextWritePrefix, isFastTextReview, isFastTextWrite, OfficeFiles } from '../../src/office/files.ts'
 import type { CoreOpenInput, CoreTask } from '../../src/office/core.ts'
-import type { Dispatch, NewOfficeTask, OfficeMaterial, OfficeTask, PlanInput, StepSpec } from '../../src/office/engine.ts'
+import { OfficeEngine, type ActualRun, type DeliveryReceipt, type Dispatch, type NewOfficeTask, type OfficeMaterial, type OfficeTask, type PlanInput, type StepSpec } from '../../src/office/engine.ts'
 import type { HumanMessage, PendingIntake } from '../../src/office/ledger.ts'
 import type { MaterialInput } from '../../src/office/materials.ts'
 
@@ -14,6 +17,7 @@ const secondProject = { id: 'PRJ-0002', name: 'Example Beta' }
 const firstTask: CoreTask = { jid: 'JOB-0001', projectId: firstProject.id, title: 'Example Alpha任务', revision: 1, workRoot: '/tmp/aiws-next-fixture' }
 const secondTask: CoreTask = { ...firstTask, jid: 'JOB-0002', projectId: secondProject.id, title: 'Example Beta任务' }
 const fixtures = [firstProject, secondProject]
+const textExecutor = { kind: 'dsh', provider: 'fixture', model: 'fixture-model', reasoningEffort: 'low' } as const
 const task = (definition: NewOfficeTask): OfficeTask => ({
   ...definition, revision: 1, phase: definition.planOnly ? 'awaiting-authorization' : 'active', materials: definition.materials ?? [],
   steps: [], planHistory: [], materialHistory: [], receipts: [],
@@ -61,6 +65,12 @@ function hostFixture(...messages: HumanMessage[]) {
       tasks.set(created.id, created)
       return created
     }),
+    setPriority: vi.fn(async (jid: string, _revision: number, deliverable: { stepId: string; key: string } | null) => {
+      const current = tasks.get(jid)!
+      current.priority = { deliverable, revision: current.revision + 1 }
+      current.revision++
+      return current
+    }),
     receiveMaterials: async (id: string, _revision: number, staged: OfficeMaterial[]) => {
       const current = tasks.get(id)!
       current.materials = [...current.materials, ...staged]
@@ -69,6 +79,7 @@ function hostFixture(...messages: HumanMessage[]) {
   }
   const host = Object.assign(Object.create(OfficeHost.prototype), {
     sessionWork: new Map(), core, materials, track: vi.fn(),
+    native: { configurations: async () => [{ provider: textExecutor.provider, model: textExecutor.model, reasoningEfforts: ['low'] }] },
     ledger: { session: async () => structuredClone(state), editSession: async (_id: string, update: (next: typeof state) => void) => update(state) },
     engine,
   }) as OfficeHost
@@ -83,7 +94,195 @@ const human = (id: string, text: string, ...refs: string[]): HumanMessage => ({ 
 
 const formalNotice = '请在Example Alpha将「请在前台登记。」保存为notice.txt，制作和逐字复核各用一个不同的 DSH 子代理，复核原件后交付正式版。'
 
+const pendingDelivery: DeliveryReceipt = {
+  id: 'receipt-1', taskId: firstTask.jid, sessionId: agent.id, mode: 'formal', status: 'pending',
+  artifacts: [], reviews: [], createdAt: '2026-12-03T07:00:00Z',
+}
+
+function deliveryHostFixture() {
+  const boundary = { openTurnStartSeq: 4 as number | null, lastTurn: 4 }
+  const events: { type: string; data: { callId: string; turn: number } }[] = []
+  const append = vi.fn((type: string, data: (typeof events)[number]['data']) => { events.push({ type, data }) })
+  const live = {
+    id: agent.id, followup: vi.fn(), session: { append, snapshotEvents: () => events },
+  }
+  const host = Object.assign(Object.create(OfficeHost.prototype), {
+    ctx: { agents: { get: () => live, turnBoundaryOf: () => ({ ...boundary }) } },
+    findReceipt: vi.fn(async () => events.find(event => event.type === 'deliverables/presented')?.data.callId),
+  }) as OfficeHost
+  const present = (receipt: DeliveryReceipt, commit: () => Promise<void>): Promise<string> =>
+    Reflect.get(host, 'presentReceipt').call(host, receipt, commit)
+  return { boundary, events, append, present, live }
+}
+
+describe('office host delivery', () => {
+  it('requires a successful commit immediately before it can append a formal card', async () => {
+    const f = deliveryHostFixture()
+    const denied = vi.fn(async () => { throw new Error('任务当前未允许交付') })
+    await expect(f.present(pendingDelivery, denied)).rejects.toThrow('任务当前未允许交付')
+    expect(denied).toHaveBeenCalledOnce()
+    expect(f.append).not.toHaveBeenCalled()
+  })
+
+  it.each(['next turn', 'no turn', 'existing card'])('checks %s again after presentation commits', async (change) => {
+    const f = deliveryHostFixture()
+    const commit = vi.fn(async () => {
+      expect(f.append).not.toHaveBeenCalled()
+      if (change === 'next turn') Object.assign(f.boundary, { openTurnStartSeq: 10, lastTurn: 7 })
+      else if (change === 'no turn') f.boundary.openTurnStartSeq = null
+      else f.events.push({ type: 'deliverables/presented', data: { turn: 4, callId: 'office-delivery:receipt-1' } })
+    })
+    const presenting = f.present(pendingDelivery, commit)
+    if (change === 'no turn') {
+      await expect(presenting).rejects.toThrow('等待原对话接收')
+      expect(f.append).not.toHaveBeenCalled()
+      await expect(f.present({ ...pendingDelivery, presentationCommittedAt: pendingDelivery.createdAt }, commit))
+        .rejects.toThrow('等待原对话接收')
+      expect(f.live.followup).toHaveBeenCalledWith(expect.objectContaining({ id: 'office-delivery:receipt-1:resume' }))
+    } else {
+      await expect(presenting).resolves.toBe('office-delivery:receipt-1')
+      expect(f.events).toHaveLength(1)
+      expect(f.events[0]?.data.turn).toBe(change === 'next turn' ? 7 : 4)
+    }
+    expect(commit).toHaveBeenCalledOnce()
+  })
+
+  it.each([true, false])('retries presentation in a paused task only when the receipt already committed (%s)', async (committed) => {
+    const record = {
+      id: firstTask.jid, phase: 'paused', steps: [], receipts: [
+        { ...pendingDelivery, presentationCommittedAt: committed ? pendingDelivery.createdAt : undefined },
+      ],
+    }
+    const get = vi.fn(async () => record)
+    const advance = vi.fn()
+    const schedule = vi.fn()
+    const host = Object.assign(Object.create(OfficeHost.prototype), {
+      ctx: { agents: { get: () => agent } }, engine: { get, advance }, schedule,
+      pumping: new Map(), current: new Map(), receiptWaits: new Map(),
+    }) as OfficeHost
+    await Reflect.get(host, 'pump').call(host, firstTask.jid)
+    expect(get).toHaveBeenCalledWith(firstTask.jid)
+    expect(advance).toHaveBeenCalledWith(record, false, expect.any(Function), expect.any(Function), false)
+    if (committed) expect(schedule).toHaveBeenCalledWith(firstTask.jid, 2_200)
+    else expect(schedule).not.toHaveBeenCalled()
+  })
+})
+
 describe('office host intake', () => {
+  it('requires the latest human message to select or clear a deliverable priority', async () => {
+    const f = hostFixture(human('first', 'Example Alpha核对当前在售商品。'))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    const deliverable = { stepId: 'price', key: 'book' }
+    const args = { jid: firstTask.jid, deliverable, userQuote: '会议先缺价', focusStepIds: ['price-source'] }
+    await expect(f.execute('work_priority', args)).rejects.toThrow('真人指令')
+    f.state.messages.push(human('priority', '会议先缺价，其余差异继续。'))
+    await expect(f.execute('work_priority', args)).resolves.toMatchObject({ graph: { revision: 2 } })
+    expect(f.engine.setPriority).toHaveBeenCalledWith(firstTask.jid, 1, deliverable, expect.stringMatching(/^[a-f0-9]{64}$/u),
+      { focusStepIds: ['price-source'], focusText: '会议先缺价' })
+    f.state.messages.push(human('clear', '取消会议的优先项。'))
+    await expect(f.execute('work_priority', args)).rejects.toThrow('真人指令')
+    await expect(f.execute('work_priority', { ...args, deliverable: null, userQuote: '取消会议的优先项' }))
+      .resolves.toMatchObject({ graph: { revision: 3 } })
+  })
+
+  it('accepts a checkpoint from an actual worker and opens the resulting pinned work file before production completes', async () => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'aiws-host-work-version-'))
+    try {
+      const files = new OfficeFiles(root)
+      const original = 'original-chat'
+      const worker = { id: 'source-worker' } as Agent
+      const run = (runId: string): ActualRun => ({
+        provider: 'dsh', runId, agentId: 'DSH 子代理', modelProvider: textExecutor.provider,
+        model: textExecutor.model, reasoningEffort: textExecutor.reasoningEffort, configEvidence: `request/header:${runId}`,
+      })
+      let stored: OfficeTask | undefined
+      const payload = 'sku,price,source\nB,,R02\n'
+      const opened = vi.fn(async ({ path }: { path: string }) => readFile(path, 'utf8'))
+      const schedule = vi.fn()
+      const engine = new OfficeEngine({
+        async load() { return structuredClone(stored) },
+        async compareAndSwap(_id, previous, next) {
+          if ((stored?.revision ?? null) !== previous) return false
+          stored = structuredClone(next)
+          return true
+        },
+      }, {
+        async available() { return { available: true } },
+        async start(dispatch) {
+          const work = await files.prepare(dispatch)
+          if (dispatch.step.id === 'source') return { state: 'running', actual: run(worker.id) }
+          const bytes = await readFile(join(work.cwd, work.inputs[0]!.path))
+          await writeFile(join(dispatch.outputLocation, '缺价清单.csv'), bytes)
+          return { state: 'succeeded', actual: run('maker-worker'), outputs: [{ key: 'table', location: '缺价清单.csv' }] }
+        },
+        async inspect() { return { state: 'unknown' } },
+      }, files, { async find() { return undefined }, async present() { throw new Error('formal work still pending') } })
+      const created = await engine.create({ id: firstTask.jid, projectId: firstTask.projectId, sessionId: original,
+        requestId: 'first', intent: '向会议交付可查出处的缺价清单，其余按正式流程完成。', planOnly: false })
+      const output = { stepId: 'formal', key: 'table' }
+      const table = [{ key: 'table', kind: 'file', filename: '缺价清单.csv' }] as const
+      const step = (id: string, options: Partial<StepSpec>): StepSpec => ({
+        id, title: id, instructions: id, executor: textExecutor, dependencies: [], materials: [], outputs: [], ...options,
+      })
+      await engine.savePlan(created.id, created.revision, {
+        reason: '先生成缺价清单工作文件', delivery: { mode: 'formal', outputs: [output] },
+        steps: [
+          step('source', { outputs: [{ key: 'batch', kind: 'text' }] }),
+          step('maker', { outputs: [...table], workFor: output, checkpointInputs: [{ stepId: 'source', key: 'batch', covered: ['B'] }] }),
+          step('formal', { outputs: [...table], dependencies: ['source'], inputs: [{ stepId: 'source', key: 'batch' }] }),
+        ],
+      })
+      const initial = await engine.dispatch(created.id)
+      const dispatch = initial.steps.find(step => step.spec.id === 'source')!.attempts[0]!.dispatch
+      const assignment = { dispatch, work: await files.prepare(dispatch) }
+      const bound = (sessionId: string) => sessionId === original ? firstTask : undefined
+      let liveWorker: Agent | undefined = worker
+      const host = Object.assign(Object.create(OfficeHost.prototype), {
+        engine, files, schedule, sessionWork: new Map(),
+        native: { worker: () => ({ ...assignment }), configurationEvidence: () => run(worker.id) },
+        core: {
+          session: async (sessionId: string) => bound(sessionId), load: async () => structuredClone(stored),
+          flowSession: async (sessionId: string) => bound(sessionId) && { ...firstTask, state: structuredClone(stored) },
+        },
+        ledger: { session: async () => ({}) },
+        ctx: { agents: { get: () => liveWorker }, get: () => ({ openWorkspacePath: opened }) },
+      }) as OfficeHost
+      const update = host.workerTools(worker).find(tool => tool.name === 'step_update')!
+      const signal = new AbortController().signal
+      const updateArgs = { eventId: 'first-batch', baseWorkVersionId: null,
+        output: { key: 'batch', text: payload }, covered: ['B'], evidence: ['R02'], pending: ['F 尚在核查'] }
+      await expect(update.execute({ ...updateArgs, taskId: 'JOB-0002' }, signal)).rejects.toThrow()
+      liveWorker = undefined
+      await expect(update.execute(updateArgs, signal)).rejects.toThrow('会话已失去')
+      liveWorker = worker
+      await expect(update.execute(updateArgs, signal)).resolves.toMatchObject({ recorded: true, disposition: 'candidate' })
+      expect(schedule).toHaveBeenCalledWith(created.id, 0)
+      await engine.dispatch(created.id)
+      const snapshot = await host.snapshot(original)
+      expect(snapshot.state).toBe('bound')
+      if (snapshot.state !== 'bound') throw new Error('missing bound task')
+      expect(snapshot.task.steps.find(step => step.title === 'source')).toMatchObject({ state: 'running' })
+      expect(snapshot.task.steps.find(step => step.title === 'formal')).toMatchObject({ state: 'waiting' })
+      expect(snapshot.task.deliveries).toEqual([])
+      const work = snapshot.task.workResults?.[0]?.current
+      expect(work).toMatchObject({ covered: ['B'], evidence: ['R02'], pending: ['F 尚在核查'] })
+      await expect(host.openFile('unbound-chat', work!.file.id, signal)).rejects.toThrow('当前会话没有')
+      await expect(host.openFile(original, work!.file.id, signal)).resolves.toBe(true)
+      await expect(opened.mock.results[0]!.value).resolves.toBe(payload)
+      const tools = host.controllerTools({ id: original } as Agent)
+      const evidence = tools.find((entry: { name: string }) => entry.name === 'work_evidence')!
+      const check = tools.find((entry: { name: string }) => entry.name === 'work_check')!
+      const ref = { jid: created.id, versionId: work!.file.id }
+      await expect(evidence.execute({ ...ref, range: { start: payload.indexOf('R02'), length: 3 } }, signal))
+        .resolves.toMatchObject({ text: 'R02', range: { start: payload.indexOf('R02'), length: 3 } })
+      await expect(check.execute({ ...ref, rule: 'nonempty' }, signal)).resolves.toMatchObject({ passed: true, versionId: ref.versionId })
+      await expect(check.execute({ ...ref, rule: 'registered-bytes', path: '/etc/hosts' }, signal)).rejects.toThrow()
+      await expect(check.execute({ ...ref, jid: 'JOB-9876', rule: 'registered-bytes' }, signal)).rejects.toThrow()
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it('does not treat a request for choices or a different task number as control consent', async () => {
     const f = hostFixture(human('first', 'Example Alpha直接处理'))
     await f.execute('work_open', { project: 'Example Alpha' })
@@ -105,8 +304,8 @@ describe('office host intake', () => {
     if (!planned) throw new Error('expected a saved plan')
     expect(planned).toMatchObject({ delivery: { mode: 'formal', outputs: [{ stepId: 'write', key: 'file' }] } })
     expect(planned.steps).toEqual([
-      expect.objectContaining({ id: 'write', executor: { kind: 'dsh' }, outputs: [{ key: 'file', kind: 'file', filename: 'notice.txt' }] }),
-      expect.objectContaining({ id: 'review', executor: { kind: 'dsh' }, dependencies: ['write'], review: [{ stepId: 'write', key: 'file' }] }),
+      expect.objectContaining({ id: 'write', executor: textExecutor, outputs: [{ key: 'file', kind: 'file', filename: 'notice.txt' }] }),
+      expect.objectContaining({ id: 'review', executor: textExecutor, dependencies: ['write'], review: [{ stepId: 'write', key: 'file' }] }),
     ])
     expect(planned.steps[0]!.instructions.startsWith(fastTextWritePrefix)).toBe(true)
     expect(planned.steps[1]!.instructions.startsWith(fastTextReviewPrefix)).toBe(true)
@@ -362,6 +561,70 @@ describe('office host intake', () => {
       { id: 'check', title: '复核', instructions: '核对原件', executor, dependencies: ['fetch'], materials: [], outputs: [], review },
     ], delivery: { mode: 'formal', outputs: review } })
     expect(f.savePlan.mock.lastCall?.[2].steps[1]?.review).toEqual(review)
+  })
+
+  it('requires a data connection or explicit sequencing for each predecessor with outputs', async () => {
+    const f = hostFixture(human('one', '请在Example Alpha汇总六路证据。'))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    const base = { instructions: '使用固定输入', executor: { kind: 'dsh' }, dependencies: [], materials: [], outputs: [] }
+    const sources = [3, 2, 2, 2, 2, 2].map((count, index) => ({
+      ...base, id: 'source' + index, title: '来源 ' + index,
+      outputs: Array.from({ length: count }, (_, key) => ({ key: 'result' + key, kind: 'file' })),
+    }))
+    const report = { ...base, id: 'report', title: '汇总', dependencies: sources.map(source => source.id) }
+    const input = { jid: firstTask.jid, revision: 1, reason: '合并固定证据' }
+    await expect(f.execute('work_plan', { ...input, steps: [...sources, report] })).rejects.toThrow('未引用其产物')
+    expect(f.savePlan).not.toHaveBeenCalled()
+
+    await f.execute('work_plan', { ...input, steps: [...sources, { ...report, inputs: 'all-dependency-outputs' }] })
+    expect(f.savePlan.mock.lastCall?.[2].steps.at(-1)?.inputs).toEqual(sources.flatMap(source =>
+      source.outputs.map(output => ({ stepId: source.id, key: output.key }))))
+    expect(f.savePlan.mock.lastCall?.[2].steps.at(-1)?.inputs).toHaveLength(13)
+
+    await f.execute('work_plan', { ...input, steps: [...sources, { ...report, inputs: 'all-dependency-outputs',
+      orderOnlyDependencies: [sources[0]!.id] }] })
+    expect(f.savePlan.mock.lastCall?.[2].steps.at(-1)?.inputs).toHaveLength(10)
+  })
+
+  it('rebases a local plan edit across runtime updates and rejects a changed plan', async () => {
+    const f = hostFixture(human('original', '请在Example Alpha汇总规格和价格。'))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    const source = { id: 'source', title: '规格', instructions: '登记规格', executor: textExecutor,
+      dependencies: [], materials: [], outputs: [{ key: 'summary', kind: 'text' }] }
+    const price = { ...source, id: 'price', title: '价格' }
+    const input = { jid: firstTask.jid, revision: 1, reason: '优先核价格' }
+    await f.execute('work_plan', { ...input, steps: [source, price] })
+    const current = f.tasks.get(firstTask.jid)!
+    const sourceBefore = structuredClone(current.steps[0]!.spec)
+    current.revision = 3
+    const edit = { basePlanRevision: current.plan!.revision, steps: [{ ...price, instructions: '仅核在售价格' }] }
+    await f.execute('work_plan', { ...input, edit })
+    expect(f.savePlan.mock.lastCall?.[1]).toBe(3)
+    expect(f.savePlan.mock.lastCall?.[2].steps.map(step => step.id)).toEqual(['source', 'price'])
+    expect(f.savePlan.mock.lastCall?.[2].steps[0]).toEqual(sourceBefore)
+    expect(f.savePlan.mock.lastCall?.[2].steps[1]?.instructions).toBe('仅核在售价格')
+    current.plan!.revision++
+    await expect(f.execute('work_plan', { ...input, edit })).rejects.toThrow('当前计划版本')
+    expect(f.savePlan).toHaveBeenCalledTimes(2)
+  })
+
+  it('wakes the controller once for a usable specialist request in the active graph', () => {
+    const queued = new Set<string>()
+    const followup = vi.fn((message: { id: string }) => queued.add(message.id))
+    const host = Object.assign(Object.create(OfficeHost.prototype), {
+      hasMessage: (_agent: unknown, id: string) => queued.has(id),
+    })
+    const first = { id: 'fixed-version', eventId: 'attachment-page', checkpointAvailable: true,
+      artifact: { stepId: 'source', key: 'pages', attemptId: 'one' }, requestHelp: '请核对第 3 页原图' }
+    const current = { id: 'JOB-0012', phase: 'active', plan: { stepIds: ['source'], delivery: {} },
+      workVersions: [first, { ...first, eventId: 'late', checkpointAvailable: false },
+        { ...first, eventId: 'conflict', conflictingFingerprints: ['other'] },
+        { ...first, eventId: 'retired', artifact: { ...first.artifact, stepId: 'retired' } }] }
+    host.notify({ followup }, current)
+    host.notify({ followup }, current)
+    expect(followup).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(followup.mock.calls[0])).toContain('fixed-version')
+    expect(JSON.stringify(followup.mock.calls[0])).toContain('请核对第 3 页原图')
   })
 
   it('lets the controller register a project source it located by tool', async () => {

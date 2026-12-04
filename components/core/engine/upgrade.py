@@ -1,0 +1,324 @@
+"""Stable launcher and reversible, per-workspace core activation for local installs."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+# Keep bootstrap dependencies in the original installation. A candidate never
+# replaces or moves its predecessor's interpreter or in-use work files.
+from aiws.core import atomic, put_json
+
+REPOSITORY = 'lakii2982/aiws-next'
+COMPONENT = ('components', 'core')
+SCHEMA = 'employee-additive-v1'
+# A release is a source tree, not a data dump. Refuse archives that would
+# exhaust the disk before anything is written outside the scratch directory.
+MAX_MEMBERS = 20000
+MAX_FILE_BYTES = 200 * 1024 * 1024
+MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def run(argv, env=None):
+    result = subprocess.run(argv, env=env, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout)[-1500:])
+    return result.stdout
+
+
+def directories(root, workspace):
+    key = hashlib.sha256(os.fsencode(workspace)).hexdigest()
+    return root / '.aiws-releases', root / '.aiws-releases' / 'workspaces' / key
+
+
+def current(root, state):
+    marker = state / 'active'
+    if not marker.exists():
+        return root
+    version = marker.read_text().strip()
+    if not re.fullmatch(r'[0-9a-f]{40}', version):
+        raise ValueError('Invalid active release')
+    return root / '.aiws-releases' / version
+
+
+def unpack(package, sha, destination):
+    """Extract only the bundled Core, keeping its standalone install layout."""
+    members = package.getmembers()
+    if len(members) > MAX_MEMBERS:
+        raise ValueError(f'Release archive has too many entries ({len(members)})')
+    prefix = (f"{REPOSITORY.rsplit('/', 1)[1]}-{sha}", *COMPONENT)
+    total, count = 0, 0
+    for item in members:
+        parts = Path(item.name).parts
+        if not parts or parts[0] != prefix[0] or '..' in parts:
+            raise ValueError('Unexpected release archive path')
+        if parts[:len(prefix)] != prefix or item.isdir():
+            continue
+        if not item.isfile() or len(parts) <= len(prefix):
+            raise ValueError('Unexpected release archive entry')
+        if item.size > MAX_FILE_BYTES:
+            raise ValueError(f'Release entry too large: {item.name}')
+        total += item.size
+        if total > MAX_TOTAL_BYTES:
+            raise ValueError('Release archive expands beyond the size limit')
+        path = destination / Path(*parts[len(prefix):])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with package.extractfile(item) as content, path.open('xb') as output:
+            shutil.copyfileobj(content, output)
+        path.chmod(0o755 if item.mode & 0o111 else 0o644)
+        count += 1
+    if not count:
+        raise ValueError('This AIWS NEXT release does not contain components/core')
+    return count
+
+
+def get_archive(sha, archive):
+    url = f'https://codeload.github.com/{REPOSITORY}/tar.gz/{sha}'
+    with urlopen(url, timeout=90) as response, archive.open('wb') as output:
+        shutil.copyfileobj(response, output)
+    with archive.open('rb') as downloaded:
+        checksum = hashlib.file_digest(downloaded, 'sha256').hexdigest()
+    with tarfile.open(archive, 'r:gz') as package:
+        unpack(package, sha, archive.parent / 'source')
+    return checksum
+
+
+def resolve_main():
+    # A reviewed commit can be pinned; otherwise follow main's tip.
+    return resolve_channel('preview')[0]
+
+
+def github_json(path):
+    req = Request(f'https://api.github.com/repos/{REPOSITORY}/{path}',
+                  headers={'User-Agent': 'aiws-local-upgrade'})
+    with urlopen(req, timeout=20) as response:
+        return json.load(response)
+
+
+def resolve_channel(channel=None):
+    """Resolve the release channel to a commit SHA.
+
+    ``stable`` follows the latest published stable AIWS NEXT tag.
+    ``preview`` follows main. Before the first published release, stable
+    falls back to main as it did for standalone Core installations.
+    ``AIWS_UPGRADE_SHA`` pins an installation to one reviewed commit; the
+    journal records the archive checksum either way.
+    """
+    pinned = os.environ.get('AIWS_UPGRADE_SHA')
+    if pinned:
+        if not re.fullmatch(r'[0-9a-f]{40}', pinned):
+            raise ValueError('AIWS_UPGRADE_SHA must be a 40-character commit ID')
+        return pinned, 'pinned'
+    channel = (channel or os.environ.get('AIWS_CHANNEL') or 'stable').strip()
+    if channel not in ('stable', 'preview'):
+        raise ValueError(f'Unknown upgrade channel: {channel}')
+    ref, selected = 'main', 'main'
+    if channel == 'stable':
+        try:
+            release = github_json('releases/latest')
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+        else:
+            tag = release.get('tag_name', '')
+            if release.get('draft') is not False or release.get('prerelease') is not False \
+                    or not isinstance(tag, str) or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+                raise ValueError('Invalid stable AIWS NEXT release')
+            ref, selected = quote(f'refs/tags/{tag}', safe=''), 'stable'
+    sha = github_json(f'commits/{ref}')['sha']
+    if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha):
+        raise ValueError('Invalid release SHA')
+    return sha, selected
+
+
+def prepare(root, sha, scratch):
+    releases = root / '.aiws-releases'
+    target = releases / sha
+    # Different workspaces may upgrade to the same release concurrently.
+    with (releases / 'build.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ready = target / '.ready'
+        if ready.is_file() and ready.read_text() == sha:
+            return target
+        checksum = get_archive(sha, scratch / 'release.tar.gz')
+        source = scratch / 'source'
+        if (source / 'engine/upgrade-schema.txt').read_text().strip() != SCHEMA:
+            raise ValueError('Release requires a dedicated data migration')
+        # A venv embeds its absolute installation path. Build at its final path.
+        if target.exists():
+            if target.is_symlink() or not (target / '.building').is_file():
+                raise ValueError('Unrecognized release directory')
+            shutil.rmtree(target)
+        (source / '.building').touch()
+        shutil.copytree(source, target)
+        run([target / 'install.sh', scratch / 'build-test', '--agent', 'cli'])
+        atomic(ready, sha.encode())
+        atomic(target / '.archive-sha256', (checksum + '\n').encode())
+        (target / '.building').unlink()
+        return target
+
+
+def cli(release, workspace, *args):
+    env = {**os.environ, 'AIWS_WORKSPACE': str(workspace)}
+    raw = run([release / 'engine/.venv/bin/aiws', '--workspace', workspace, *args], env)
+    result = json.loads(raw)
+    if not result['ok']:
+        raise RuntimeError(str(result['error']))
+    return result['result']
+
+
+def verify(release, workspace, expected):
+    actual = cli(release, workspace, 'doctor')
+    for key in ('sqlite', 'projects', 'jobs'):
+        if actual[key] != expected[key]:
+            raise ValueError(f'Workspace verification failed: {key}')
+    if sorted(actual['changed_artifacts']) != sorted(expected['changed_artifacts']):
+        raise ValueError('Workspace verification failed: file fingerprints')
+    tasks = cli(release, workspace, 'job', 'list', '--params', '{"limit":1,"status":null}')
+    if tasks['items']:
+        cli(release, workspace, 'job', 'resume', '--params', json.dumps({'jid': tasks['items'][0]['job_id']}))
+
+
+def rules_note(release, workspace):
+    """Explain when workspace rules predate the release and were left alone.
+
+    Upgrades never overwrite AGENTS.md: a customized copy would lose the
+    user's edits, and agents keep following stale rules silently. New
+    capabilities such as entry memory only activate once the rules mention
+    them, so the upgrade record must say so.
+    """
+    rules = workspace / 'AGENTS.md'
+    default = release / 'engine' / 'workspace_rules.md'
+    if not rules.is_file() or not default.is_file():
+        return None
+    if rules.read_bytes() == default.read_bytes():
+        return None
+    return ('工作区 AGENTS.md 与新版默认规则不同，升级未覆盖；'
+            '条目记忆（save_memory_note）等新能力要合并 engine/workspace_rules.md '
+            '的新约定后才会被 Agent 使用，或备份后重跑 install.sh 更新规则')
+
+
+def upgrade(root, workspace, state):
+    previous = current(root, state)
+    journal = state / 'upgrade.json'
+    marker = state / 'active'
+    # An interrupted activation can only be pending in the short interval
+    # between the atomic pointer write and the final journal update.
+    record = json.loads(journal.read_text()) if journal.exists() else {}
+    if record.get('phase') == 'activating':
+        restore_pointer(marker, record['previous'])
+        record.update(phase='recovered')
+        put_json(journal, record)
+        previous = current(root, state)
+    sha, channel = resolve_channel()
+    if previous.name == sha:
+        return {'phase': 'current', 'version': sha, 'channel': channel}
+    prior = None if previous == root else previous.name
+    record = dict(schema_version=1, phase='preparing', target=sha, previous=prior, channel=channel)
+    put_json(journal, record)
+    try:
+        backup = cli(previous, workspace, 'backup')
+        record.update(phase='backup_created', backup=backup)
+        put_json(journal, record)
+        with tempfile.TemporaryDirectory(dir=state) as stage:
+            scratch = Path(stage)
+            trial = scratch / 'trial'
+            cli(previous, workspace, 'restore', '--params', json.dumps(dict(archive=backup['path'], destination=str(trial))))
+            baseline = cli(previous, trial, 'doctor')
+            candidate = prepare(root, sha, scratch)
+            archive = candidate / '.archive-sha256'
+            if archive.is_file():
+                record.update(archive_sha256=archive.read_text().strip())
+                put_json(journal, record)
+            verify(candidate, trial, baseline)
+            live = cli(previous, workspace, 'doctor')
+            verify(candidate, workspace, live)
+            record.update(phase='activating')
+            put_json(journal, record)
+            atomic(marker, sha.encode())
+            verify(current(root, state), workspace, live)
+        # Backfill additive workspace structure (e.g. 记忆/条目/ and MEMORY.md
+        # for projects created before entry memory) with the active release.
+        active = current(root, state)
+        backfilled = cli(active, workspace, 'init').get('memory_backfill')
+        if backfilled:
+            record.update(memory_backfill=backfilled)
+        note = rules_note(active, workspace)
+        if note:
+            record.update(workspace_rules=note)
+        record.update(phase='complete')
+        put_json(journal, record)
+        return record
+    except Exception as error:
+        restore_pointer(marker, prior)
+        record.update(phase='rolled_back', detail=str(error))
+        put_json(journal, record)
+        raise
+
+
+def restore_pointer(marker, prior):
+    if prior is None:
+        marker.unlink(missing_ok=True)
+    else:
+        atomic(marker, prior.encode())
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    args = sys.argv[1:]
+    workspace = Path(os.environ.get('AIWS_WORKSPACE', root.parent / 'Workspace'))
+    # argparse also accepts --workspace after the operation.
+    for index, arg in enumerate(args):
+        if arg == '--workspace' and index + 1 < len(args):
+            workspace = Path(args[index + 1])
+        elif arg.startswith('--workspace='):
+            workspace = Path(arg.partition('=')[2])
+    workspace = workspace.expanduser().resolve()
+    os.environ.update(AIWS_WORKSPACE=str(workspace), AIWS_LAUNCHER=str(root / 'aiws'))
+    _, state = directories(root, workspace)
+    state.mkdir(parents=True, exist_ok=True)
+    operation = [arg for i, arg in enumerate(args) if arg != '--workspace' and
+                 not arg.startswith('--workspace=') and (i == 0 or args[i-1] != '--workspace')]
+    upgrading = operation == ['upgrade']
+    with (state / 'session.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if upgrading else fcntl.LOCK_SH)
+        journal = state / 'upgrade.json'
+        if journal.exists() and json.loads(journal.read_text()).get('phase') == 'activating':
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            interrupted = json.loads(journal.read_text())
+            if interrupted['phase'] == 'activating':
+                restore_pointer(state / 'active', interrupted['previous'])
+                put_json(journal, {**interrupted, 'phase': 'recovered'})
+            if not upgrading:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+        if upgrading:
+            result = upgrade(root, workspace, state)
+            print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
+            return
+        release = current(root, state)
+        if args == ['--mcp']:
+            # Each tool call goes through this launcher; do not hold a read lock
+            # for an idle desktop server's entire lifetime.
+            executable = release / 'engine/.venv/bin/aiws-mcp'
+            args = []
+        else:
+            os.set_inheritable(lock.fileno(), True)
+            executable = release / 'engine/.venv/bin/aiws'
+        os.execv(executable, [str(executable), *args])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        print(json.dumps({'ok': False, 'error': {'code': 'UPGRADE_OR_LAUNCH_FAILED', 'message': str(error)}}))
+        sys.exit(1)

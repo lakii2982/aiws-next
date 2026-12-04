@@ -20,7 +20,7 @@ export function apply(ctx: Context & { connection: ConnectionHandle; sessions: I
     ctx.sessions.binding(id as SessionId)?.session.projections.faceOf('agentPreset').getSnapshot() === 'aiws-next-work-controller',
   file => desktop.pathFor(file)))
   ctx.slots.inject('conversation.view', () => ctx.slots.register({
-    name: 'conversation.view', id: 'aiws-office-task-flow', order: 50, label: '任务流程图',
+    name: 'conversation.view', id: 'aiws-office-task-flow', order: 50, label: '任务进度',
     inject: (sessionId: string) => ({ officeSessionId: sessionId }),
   }, ({ officeSessionId }: { officeSessionId: string }) => <TaskFlow connection={ctx.connection} sessionId={officeSessionId} />))
   ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({

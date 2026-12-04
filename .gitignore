@@ -3,3 +3,10 @@ node_modules/
 .env
 coverage/
 .DS_Store
+
+# Local Python build and test files for the bundled Core.
+__pycache__/
+.pytest_cache/
+.venv/
+.aiws-releases/
+*.egg-info/

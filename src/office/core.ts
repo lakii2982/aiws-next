@@ -1,3 +1,4 @@
+import { bundledCore } from './components.ts'
 import { spawn } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -36,7 +37,7 @@ export interface CoreTransport {
 
 type PendingRpc = { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 
-/** The Core launcher supports newline-delimited MCP stdio. Each server tool invokes the installed release. */
+/** Core uses newline-delimited MCP stdio. */
 export class CoreMcpTransport implements CoreTransport {
   private child?: ChildProcessWithoutNullStreams
   private ready?: Promise<void>
@@ -50,9 +51,10 @@ export class CoreMcpTransport implements CoreTransport {
   private connect(): Promise<void> {
     if (this.closed) return Promise.reject(new CoreError('ENTRY_UNAVAILABLE', 'Core connection is closed'))
     if (this.ready) return this.ready
-    const child = spawn(this.launcher, ['--mcp'], {
+    const bundled = this.launcher === bundledCore
+    const child = spawn(bundled ? process.execPath : this.launcher, bundled ? [bundledCore, '--mcp'] : ['--mcp'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, AIWS_WORKSPACE: this.workspace },
+      env: { ...process.env, ...(bundled ? { ELECTRON_RUN_AS_NODE: '1' } : {}), AIWS_WORKSPACE: this.workspace },
     })
     this.child = child
     let buffer = ''
@@ -102,7 +104,7 @@ export class CoreMcpTransport implements CoreTransport {
       protocolVersion: '2024-11-05',
       capabilities: {},
       clientInfo: { name: 'AI Workspace NEXT', version: '1.0.0' },
-    }, Math.min(this.timeoutMs, 10_000)).then(response => {
+    }, bundled ? this.timeoutMs : Math.min(this.timeoutMs, 10_000)).then(response => {
       if (!str(object(response).protocolVersion)) throw new CoreError('CORE_PROTOCOL', 'Core MCP setup was incomplete')
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`)
     }).catch(error => {
@@ -165,6 +167,11 @@ export interface CoreOpenInput {
   project?: string
   jid?: string
   newTask?: boolean
+}
+interface BoundRecovery {
+  sessionId: string
+  jid?: string
+  projectId?: string
 }
 export type CoreOpenResult =
   | { status: 'opened'; task: CoreTask; bound: true; replayed: boolean }
@@ -239,9 +246,8 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
   constructor(private readonly options: CoreOfficeOptions) {
     if (!isAbsolute(options.workspace)) throw new CoreError('INVALID_SCOPE', 'An absolute Core workspace path is required')
     this.workspace = resolve(options.workspace)
-    const launcher = options.launcher ?? process.env.AIWS_CORE_LAUNCHER
-    if (!options.transport && !launcher) throw new CoreError('ENTRY_UNAVAILABLE', 'Configure the installed AI Workspace Core launcher')
-    this.transport = options.transport ?? new CoreMcpTransport(launcher!, this.workspace)
+    const launcher = options.launcher ?? bundledCore
+    this.transport = options.transport ?? new CoreMcpTransport(launcher, this.workspace)
   }
 
   close(): void { this.transport.close?.() }
@@ -314,6 +320,60 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
     if (!jid) return
     const { state } = await this.get(jid)
     return this.task(jid, state?.projectId)
+  }
+
+  /** Core authenticates the current binding before reconciling this one task. */
+  async reconcileBoundJob(input: BoundRecovery): Promise<CoreTask> {
+    if (!input.sessionId || input.jid && !/^JOB-\d+$/u.test(input.jid)
+      || input.projectId && !/^PRJ-\d+$/u.test(input.projectId)) {
+      throw new CoreError('INVALID_SCOPE', '任务对账需要有效的原会话和工作范围。')
+    }
+    let expectedJob = input.jid
+    let unknownReceipt = false
+    try {
+      const receipt = object(await this.transport.call('reconcile_job_payload', {
+        session_id: input.sessionId, ...(input.jid && { jid: input.jid }), ...(input.projectId && { project_id: input.projectId }),
+      }))
+      const { recovered, unresolved } = receipt
+      if (!Array.isArray(recovered) || recovered.length > 1 || recovered.some(jid => typeof jid !== 'string' || !/^JOB-\d+$/u.test(jid))
+        || !Array.isArray(unresolved) || unresolved.some(id => typeof id !== 'string')) {
+        throw new CoreError('CORE_PROTOCOL', 'Core 未返回可核验的单任务对账回执。')
+      }
+      if (unresolved.length) throw new CoreError('REMOTE_DRIFT', 'Core 对账后仍有未解决的远端载荷差异，当前任务无法续办。')
+      if (expectedJob && recovered.length && recovered[0] !== expectedJob) {
+        throw new CoreError('INVALID_SCOPE', 'Core 对账回执指向了另一个任务。')
+      }
+      expectedJob ??= recovered[0] as string | undefined
+    } catch (error) {
+      if (coreCode(error, 'UNSUPPORTED_CORE')) throw new CoreError('UNSUPPORTED_CORE', '当前 Core 版本不支持按绑定会话修复任务载荷。请切换到支持 reconcile_job_payload 的 Core 后续办。')
+      if (!coreCode(error, 'TIMEOUT', 'ENTRY_UNAVAILABLE')) throw error
+      if (!expectedJob) throw new CoreError('WRITE_UNCONFIRMED', 'Core 对账回执丢失，无法确认原任务号。')
+      unknownReceipt = true
+    }
+
+    try {
+      const jid = await this.sessionJob(input.sessionId)
+      if (!jid || (expectedJob && jid !== expectedJob)) throw new CoreError('INVALID_SCOPE', '原会话的任务绑定已变化，无法续办。')
+      const logical = await this.get(jid)
+      const state = object(logical.state)
+      const workPlan = object(state.plan)
+      if (!logical.state || logical.graph?.version !== logical.state.revision || !str(state.requestId) || !str(state.sessionId)
+        || !['active', 'awaiting-authorization', 'paused', 'stopped'].includes(String(state.phase))
+        || !['materials', 'materialHistory', 'steps', 'planHistory', 'receipts'].every(key => Array.isArray(state[key]))
+        || (state.plan !== undefined && (!revision(workPlan.revision) || !Array.isArray(workPlan.stepIds)
+          || workPlan.stepIds.some(id => typeof id !== 'string' || !(state.steps as unknown[]).some(step => object(step).id === id))))) {
+        throw new CoreError('WRITE_UNCONFIRMED', 'Core 远端未回读到该任务的完整办公版本，无法继续派工。')
+      }
+      if (input.projectId && logical.state.projectId !== input.projectId) {
+        throw new CoreError('INVALID_SCOPE', '远端办公任务与已确认项目不同。')
+      }
+      const task = await this.task(jid, logical.state.projectId)
+      if (await this.sessionJob(input.sessionId) !== jid) throw new CoreError('INVALID_SCOPE', '原会话的任务绑定已变化，无法续办。')
+      return task
+    } catch (error) {
+      if (!unknownReceipt || coreCode(error, 'INVALID_SCOPE')) throw error
+      throw new CoreError('WRITE_UNCONFIRMED', 'Core 对账回执丢失，远端也未确认完整的办公版本。')
+    }
   }
 
   /** Only the display path may read Core's local commit mirror. Commands still go through Core. */
@@ -468,9 +528,10 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
         if (coreCode(error, 'CONFLICT')) continue
         if (coreCode(error, 'TIMEOUT', 'ENTRY_UNAVAILABLE')) {
           const latest = await this.get(jid)
-          if (isDeepStrictEqual(latest.state, persisted)) return true
-          if (latest.revision !== current.revision) {
-            throw new CoreError('WRITE_UNCONFIRMED', 'The Core revision advanced before the write receipt was recovered')
+          const sameState = isDeepStrictEqual(latest.state, persisted)
+          if (latest.revision > current.revision && sameState) return true
+          if (latest.revision !== current.revision || sameState) {
+            throw new CoreError('WRITE_UNCONFIRMED', 'Core did not confirm the complete saved Office state and its advanced revision')
           }
         }
         throw error
@@ -653,7 +714,7 @@ async function readGitBlob(root: string, path: string, commit: string): Promise<
 }
 
 const nodeStatus: Record<StepStatus, string> = {
-  waiting: 'blocked', ready: 'ready', blocked: 'blocked', claimed: 'dispatching',
+  waiting: 'blocked', ready: 'ready', blocked: 'blocked', claimed: 'dispatching', submitting: 'dispatching', accepted: 'dispatching',
   running: 'running', completed: 'succeeded', failed: 'failed', withdrawn: 'stopped', historical: 'superseded',
 }
 

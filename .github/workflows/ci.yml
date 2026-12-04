@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   verify:
+    env:
+      AIWS_OFFICE_TEST_LOCKED: '1'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -20,9 +22,21 @@ jobs:
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r components/core/engine/requirements.lock
+      - run: |
+          echo "AIWS_NEXT_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          echo "AIWS_OFFICE_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
       - run: pnpm test
+      - run: pnpm test:components
       - run: node --test scripts/release-index.test.mjs scripts/release-preflight.test.mjs
       - run: pnpm build
+      - name: Open both components from the packed plugin
+        run: |
+          pnpm pack --pack-destination "$RUNNER_TEMP"
+          python scripts/verify-packed-components.py "$RUNNER_TEMP"/aiws-next-*.tgz
       - name: Verify committed platform bundle
         run: |
           git diff --exit-code -- lib

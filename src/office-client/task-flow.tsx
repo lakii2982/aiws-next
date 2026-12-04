@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { FlowTask, TaskSnapshot } from './contract.ts'
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import type { FlowTask, FlowWorkResult, FlowWorkVersion, TaskSnapshot } from './contract.ts'
 import { isArchived, TaskGraph } from './graph.tsx'
-import { FileList, formatTime, MaterialList, statusLabel, type OpenFile } from './presentation.tsx'
+import { CoverageDetails, FileList, formatTime, MaterialList, statusLabel, type OpenFile } from './presentation.tsx'
 import { officeRpc, OfficeRpcError, type OfficeConnection } from './rpc.ts'
 import styles from './office.css?raw'
 
@@ -12,12 +12,14 @@ type FlowRead = { snapshot?: TaskSnapshot; at?: string; problem?: string }
 
 function readFailure(error: unknown) {
   if (error instanceof OfficeRpcError) {
-    if (error.code.endsWith('/not-controller')) return { clear: true, problem: '请在 AI Workspace 工作主控会话中查看任务流程图。' }
+    if (error.code.endsWith('/not-controller')) return { clear: true, problem: '请在 AI Workspace 工作主控会话中查看任务进度。' }
     if (/denied|not-found|forbidden|unauthorized/u.test(error.code)) return { clear: true, problem: '当前账号无法读取该会话的任务。' }
     if (error.code.endsWith('/setup')) return { clear: false, problem: error.message }
   }
   return { clear: false, problem: '任务暂时无法同步。' }
 }
+
+const presentationStatus = (state: string) => statusLabel(state === 'pending' ? 'prepared' : state)
 
 function useSnapshot(connection: OfficeConnection, sessionId: string) {
   const state = useSyncExternalStore(connection.state.subscribe, connection.state.getSnapshot)
@@ -63,7 +65,72 @@ function useSnapshot(connection: OfficeConnection, sessionId: string) {
   }
 }
 
+function WorkVersion({ version, openFile, inspectStep }: {
+  version: FlowWorkVersion; openFile: OpenFile; inspectStep: (id: string) => void
+}) {
+  const { stepId } = version
+  return <div className="aiws-office-work-version">
+    <FileList files={[version.file]} openFile={openFile} />
+    {version.at && <p className="aiws-office-muted">登记于 <time dateTime={version.at}>{formatTime(version.at)}</time></p>}
+    <CoverageDetails {...version} />
+    {version.reason && <p>{version.reason}</p>}
+    {stepId && <button type="button" className="aiws-office-button" onClick={() => inspectStep(stepId)}>查看制作步骤</button>}
+  </div>
+}
+
+function WorkResult({ result, openFile, inspectStep }: {
+  result: FlowWorkResult; openFile: OpenFile; inspectStep: (id: string) => void
+}) {
+  const title = useId()
+  const [selectedId, select] = useState('')
+  const history = result.history ?? []
+  const historical = history.find(version => version.id === selectedId)
+  const version = historical ?? result.current
+  const { stepId } = result
+  const openVersion: OpenFile = (id, signal) => {
+    // Keep the clicked version selected if a newer snapshot arrives during the open.
+    if (version?.file.id === id) select(version.id)
+    return openFile(id, signal)
+  }
+  return <section className="aiws-office-work-result" aria-labelledby={title}>
+    <header>
+      <h3 id={title}>{result.title}</h3>
+      {result.priority && <span className="aiws-office-priority">当前优先</span>}
+    </header>
+    {result.focus && <p>{result.focus}</p>}
+    {history.length > 0 && <label className="aiws-office-version-choice">
+      工作版本
+      <select className="aiws-office-button" value={historical?.id ?? ''} onChange={event => select(event.currentTarget.value)}>
+        <option value="">{result.current ? '当前工作版本' : '暂无当前工作版本'}</option>
+        {history.map(previous => <option key={previous.id} value={previous.id}>
+          历史 · {previous.at ? `${formatTime(previous.at)} · ` : ''}{previous.file.name} · {previous.id.slice(0, 12)}
+        </option>)}
+      </select>
+    </label>}
+    {version ? <>
+      {history.length === 0 && <p className="aiws-office-work-label">当前工作版本</p>}
+      <WorkVersion key={version.id} version={version} openFile={openVersion} inspectStep={inspectStep} />
+    </> : <p className="aiws-office-muted">尚无可打开的当前工作版本。</p>}
+    {result.pending?.length ? <div className="aiws-office-work-pending"><strong>当前待核</strong>
+      <ul>{result.pending.map((item, index) => <li key={index}>{item}</li>)}</ul>
+    </div> : null}
+    {!version?.stepId && stepId && <button type="button" className="aiws-office-button" onClick={() => inspectStep(stepId)}>查看制作步骤</button>}
+  </section>
+}
+
+type TaskView = { kind: 'results' } | { kind: 'graph'; stepId?: string }
+
 function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile }) {
+  const [chosen, choose] = useState<TaskView>()
+  const graphButton = useRef<HTMLButtonElement>(null)
+  const viewId = useId()
+  const workResults = task.workResults
+  const view = chosen ?? (workResults ? { kind: 'results' } : { kind: 'graph' })
+  const resultsVisible = workResults !== undefined && view.kind === 'results'
+  function inspectStep(stepId: string) {
+    choose({ kind: 'graph', stepId })
+    graphButton.current?.focus()
+  }
   const names = new Map(task.steps.map(step => [step.id, step.title]))
   const planVersions = task.planHistory.filter(plan => plan.revision !== task.planRevision)
     .sort((left, right) => right.revision - left.revision)
@@ -72,9 +139,11 @@ function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile })
     planVersions.unshift({ revision: task.planRevision, reason: task.planReason, stepIds })
   }
   const attempts = task.steps.flatMap(step => step.attempts)
-  const confirmed = attempts.filter(attempt => attempt.runId).length
+  const progressed = new Set(['running', 'succeeded', 'success', 'completed', 'done'])
+  const accepted = attempts.filter(attempt => attempt.runId && !attempt.startedAt && attempt.state === 'accepted').length
+  const confirmed = attempts.filter(attempt => attempt.runId && (attempt.startedAt || progressed.has(attempt.state))).length
   const unresolved = attempts.some(attempt => attempt.state === 'conflicting' ||
-    (!attempt.runId && (attempt.state === 'submitting' || attempt.state === 'unknown')))
+    (!attempt.startedAt && (attempt.state === 'submitting' || attempt.state === 'unknown')))
   const lastReceipt = task.deliveries.at(-1)
   return <>
     <div className="aiws-office-task-facts" aria-label="任务状态">
@@ -83,14 +152,28 @@ function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile })
       <span>{statusLabel(task.phase)}</span>
       {task.planRevision !== undefined && <span>计划 v{task.planRevision}</span>}
       <span>{unresolved ? '已确认运行' : '实际运行'} {confirmed} 次</span>
+      {accepted > 0 && <span>已受理待执行 {accepted} 次</span>}
       {unresolved && <span>有启动状态待核实</span>}
     </div>
-    {lastReceipt && <p className="aiws-office-notice" aria-label="最近一条历史回执">
-      <strong>历史回执</strong> · {lastReceipt.grade === 'draft' ? '初稿' : '正式版'} · {statusLabel(lastReceipt.state)}
+    {lastReceipt && !resultsVisible && <p className="aiws-office-notice" aria-label="最近一条历史回执">
+      <strong>历史回执</strong> · {lastReceipt.grade === 'draft' ? '初稿' : '正式版'} · {presentationStatus(lastReceipt.state)}
       {lastReceipt.files.length > 0 && ` · ${lastReceipt.files.map(file => file.name).join('、')}`}
     </p>}
     {task.waiting && <p className="aiws-office-notice">{task.waiting}</p>}
-    {task.steps.length ? <TaskGraph task={task} openFile={openFile} /> : <p className="aiws-office-muted">等待制定计划。</p>}
+    {workResults && <div className="aiws-office-view-switch" role="group" aria-label="任务视图">
+      <button type="button" className="aiws-office-button" aria-pressed={resultsVisible} aria-controls={viewId}
+        onClick={() => choose({ kind: 'results' })}>工作成果</button>
+      <button ref={graphButton} type="button" className="aiws-office-button" aria-pressed={!resultsVisible} aria-controls={viewId}
+        onClick={() => choose({ kind: 'graph' })}>流程图</button>
+    </div>}
+    <div id={viewId}>
+      {resultsVisible ? (workResults.length ? <div className="aiws-office-work-results">
+        {workResults.map(result => <WorkResult key={result.key} result={result} openFile={openFile} inspectStep={inspectStep} />)}
+      </div> : <p className="aiws-office-muted">尚无可打开的工作版本。</p>) : (
+        task.steps.length ? <TaskGraph task={task} openFile={openFile} initialStep={view.kind === 'graph' ? view.stepId : undefined} />
+          : <p className="aiws-office-muted">等待制定计划。</p>
+      )}
+    </div>
     {task.materials.length > 0 && <details><summary>材料与版本 · {task.materials.length}</summary><MaterialList materials={task.materials} /></details>}
     {(task.planHistory.length > 0 || task.planReason) && <details><summary>计划调整 · {planVersions.length}</summary><ol className="aiws-office-plan-timeline">
       {planVersions.map(plan => <li key={plan.revision} className="aiws-office-plan-event">
@@ -103,7 +186,7 @@ function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile })
     </ol></details>}
     {task.deliveries.length > 0 && <details open><summary>交付记录 · {task.deliveries.length}</summary><ul className="aiws-office-records">
       {task.deliveries.map(delivery => <li key={delivery.id}>
-        <strong>{delivery.grade === 'draft' ? '初稿' : '正式版'} · {statusLabel(delivery.state)}</strong>
+        <strong>{delivery.grade === 'draft' ? '初稿' : '正式版'} · {presentationStatus(delivery.state)}</strong>
         {delivery.at && <span>{formatTime(delivery.at)}</span>}
         {delivery.conversationId && <span>原会话 <code>{delivery.conversationId}</code></span>}
         {delivery.review && <span>复核 {delivery.review.split('、').map(statusLabel).join('、')}</span>}
@@ -117,10 +200,10 @@ function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile })
 
 function SessionFlow({ connection, sessionId }: { connection: OfficeConnection; sessionId: string }) {
   const { snapshot, problem, at, refresh, offline } = useSnapshot(connection, sessionId)
-  return <section className="aiws-office aiws-office-flow" aria-label="任务流程图">
+  return <section className="aiws-office aiws-office-flow" aria-label="任务进度">
     <style>{styles}</style>
     <header className="aiws-office-toolbar">
-      <div><h2>{snapshot?.state === 'bound' ? snapshot.task.title : '任务流程图'}</h2>
+      <div><h2>{snapshot?.state === 'bound' ? snapshot.task.title : '任务进度'}</h2>
         {at && <p className="aiws-office-muted">最近同步 <time dateTime={at}>{formatTime(at)}</time></p>}
       </div>
       <button className="aiws-office-button" type="button" onClick={refresh} disabled={offline}>刷新</button>

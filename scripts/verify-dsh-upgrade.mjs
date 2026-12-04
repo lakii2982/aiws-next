@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseArgs, promisify } from 'node:util'
 import { boot, initProfile, loadProfileDirectory, readProfilePatches } from '@deepseek-ai/dsh-app-boot'
 import { PluginManager } from '@deepseek-ai/dsh-plugin-manager'
@@ -14,6 +15,17 @@ const repository = 'lakii2982/aiws-next'
 const repoURL = 'https://github.com/' + repository
 const execFile = promisify(execFileCallback)
 const commitPattern = /^[0-9a-f]{40}$/iu
+const componentProbe = fileURLToPath(new URL('./verify-packed-components.py', import.meta.url))
+const componentArtifacts = [
+  'components/core/run.mjs',
+  'components/core/engine/requirements.lock',
+  'components/core/engine/aiws/mcp_server.py',
+  'components/core/engine/aiws/remote_store.py',
+  'components/agent-bridge/server/bridge.mjs',
+  'components/agent-bridge/server/runner.mjs',
+  'components/agent-bridge/server/lib/acp.mjs',
+  'components/agent-bridge/server/lib/codex-app.mjs',
+]
 
 function fail(message) {
   throw new Error(`DSH upgrade verification failed: ${message}`)
@@ -45,11 +57,24 @@ async function inspect(profile, packageName, expectedCommit) {
   return { manifest, installed }
 }
 
-async function assertReleaseArtifacts(profile, packageName, commit) {
-  for (const file of ['lib/index.js', 'lib/client.js', 'lib/index.d.ts', 'cordis.patch.yml']) {
-    const installed = await readFile(join(profile, 'node_modules', packageName, file))
+async function assertReleaseArtifacts(root, commit, files) {
+  for (const file of files) {
+    const installed = await readFile(join(root, file))
     const { stdout } = await execFile('git', ['show', `${commit}:${file}`], { cwd: process.cwd(), encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 })
     if (!installed.equals(stdout)) fail(`installed ${file} differs from candidate commit ${commit}`)
+  }
+}
+
+async function assertInstalledComponents(root, commit, manifest, cwd) {
+  const { stdout } = await execFile('git', ['ls-tree', '--name-only', commit, '--', 'components'])
+  if (!stdout.trim() && !manifest.files?.some(file => file.startsWith('components/'))) return
+  await assertReleaseArtifacts(root, commit, componentArtifacts)
+  const python = process.env.AIWS_NEXT_PYTHON || 'python3'
+  try {
+    const { stdout: passed } = await execFile(python, [componentProbe, '--installed', root], { cwd, timeout: 150_000 })
+    process.stdout.write(passed)
+  } catch (error) {
+    fail(`installed component probe failed: ${error.stderr || error.message}`)
   }
 }
 
@@ -114,6 +139,8 @@ async function main() {
   const sandbox = await mkdtemp(join(tmpdir(), 'aiws-next-dsh-upgrade-'))
   const profile = join(sandbox, 'profiles', 'upgrade-gate')
   const anchor = join(sandbox, 'dsh-installation.json')
+  const installedRoot = join(profile, 'node_modules', 'aiws-next')
+  const pluginArtifacts = ['lib/index.js', 'lib/client.js', 'lib/index.d.ts', 'cordis.patch.yml']
   const previousPatch = ['cordis.patch.yml', 'cordis.yml']
 
   try {
@@ -129,7 +156,7 @@ async function main() {
       const before = await inspect(profile, 'aiws-next', from)
       const baseline = await candidatePackage(from)
       if (before.installed.version !== baseline.version) fail('installed baseline version does not match its release')
-      await assertReleaseArtifacts(profile, 'aiws-next', from)
+      await assertReleaseArtifacts(installedRoot, from, pluginArtifacts)
       await writeFile(join(profile, 'cordis.patch.yml'), JSON.stringify([
         { id: 'aiws-next', config: { workspaceRoot: join(sandbox, 'office-workspace') } },
       ]))
@@ -145,13 +172,14 @@ async function main() {
       if (!update.result.changed || update.result.application === 'failed') fail(`PluginManager rejected the Discover update: ${JSON.stringify(update)}`)
       const after = await inspect(profile, 'aiws-next', to)
       if (after.installed.version !== candidate.version) fail(`installed version ${after.installed.version} differs from candidate ${candidate.version}`)
-      await assertReleaseArtifacts(profile, 'aiws-next', to)
+      await assertReleaseArtifacts(installedRoot, to, pluginArtifacts)
       if (compareVersions(after.installed.version, before.installed.version) <= 0) fail(`candidate ${after.installed.version} is not newer than installed ${before.installed.version}`)
       if (JSON.stringify(manifestWithoutTarget(before.manifest, 'aiws-next')) !== JSON.stringify(manifestWithoutTarget(after.manifest, 'aiws-next'))) fail('the upgrade changed profile dependencies outside aiws-next')
       for (let position = 0; position < previousPatch.length; position += 1) {
         const current = await readFile(join(profile, previousPatch[position]))
         if (!current.equals(patches[position])) fail(`the upgrade changed ${previousPatch[position]}`)
       }
+      await assertInstalledComponents(installedRoot, to, candidate, sandbox)
       process.stdout.write(`DSH Git upgrade verified: aiws-next ${before.installed.version} -> ${after.installed.version}\n`)
     } finally {
       try { await ctx?.fiber.dispose() } finally { await index.close() }

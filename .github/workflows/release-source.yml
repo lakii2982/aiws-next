@@ -45,6 +45,10 @@ jobs:
           node-version: 24.18.1
       - uses: pnpm/action-setup@v4
         if: steps.version.outputs.tag
+      - uses: actions/setup-python@v5
+        if: steps.version.outputs.tag
+        with:
+          python-version: '3.12'
       - name: Verify the exact candidate before allowing its version tag
         if: steps.version.outputs.tag
         env:
@@ -52,5 +56,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           pnpm install --frozen-lockfile
+          if test -f components/core/engine/requirements.lock; then
+            python -m pip install -r components/core/engine/requirements.lock
+            export AIWS_NEXT_PYTHON="$(command -v python)"
+          fi
           baseline="$(bash scripts/upgrade-baseline.sh "$TAG")"
           node scripts/verify-dsh-upgrade.mjs --from "$baseline" --to "$GITHUB_SHA"
