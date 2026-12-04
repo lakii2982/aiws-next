@@ -1,16 +1,8 @@
 import { readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'tsdown'
 
-const inlineCss = {
-  name: 'inline-css',
-  resolveId(source: string, importer?: string) {
-    if (source.endsWith('.css?raw') && importer) return resolve(dirname(importer), source)
-  },
-  load(id: string) {
-    if (id.endsWith('.css?raw')) return { code: `export default ${JSON.stringify(readFileSync(id.slice(0, -4), 'utf8'))}`, moduleType: 'js' as const }
-  },
-}
+const stylesheet = fileURLToPath(new URL('./src/office-client/office.css', import.meta.url))
 
 export default defineConfig([
   {
@@ -20,11 +12,15 @@ export default defineConfig([
   },
   {
     entry: { client: 'src/office-client/index.tsx' }, outDir: 'lib', format: 'cjs', platform: 'browser',
-    clean: false, dts: false, plugins: [inlineCss],
+    clean: false, dts: false,
+    plugins: [{ name: 'watch-office-styles', buildStart() { this.addWatchFile(stylesheet) } }],
     deps: { neverBundle: ['react', 'react/jsx-runtime', 'react-dom'] },
     outputOptions: {
       entryFileNames: 'client.js',
-      banner: 'window.__ModuleLoader__.load({ id: "aiws-next", factory: (require) => {',
+      banner() {
+        const css = JSON.stringify(readFileSync(stylesheet, 'utf8'))
+        return `window.__ModuleLoader__.load({ id: "aiws-next", meta: () => ({ stylesheets: { "office.css": { text: () => ${css} } } }), factory: (require) => {`
+      },
       intro: 'var module = { exports: {} }; var exports = module.exports;',
       footer: 'return module.exports; } });',
     },

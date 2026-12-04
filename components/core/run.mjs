@@ -16,7 +16,6 @@ const pythonArgs = args[0] === '--mcp'
     ? ['-c', 'import sys; print(sys.executable)']
     : ['-m', 'aiws', ...args]
 const env = { ...process.env, PYTHONPATH: engine, PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1' }
-delete env.AIWS_LAUNCHER
 delete env.PYTHONHOME
 const localUv = join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'uv.exe' : 'uv')
 const uv = process.env.UV || (existsSync(localUv) ? localUv : 'uv')

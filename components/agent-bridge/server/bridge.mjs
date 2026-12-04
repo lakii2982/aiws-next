@@ -25,7 +25,6 @@ import {
   readTask,
   readTextFile,
   tailFile,
-  taskDir,
   taskPaths,
   updateTask,
   writeJsonAtomic,

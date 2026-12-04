@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, mkdir, open, realpath, unlink } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
-import { CoreError, readScopedFile, sha256, within } from './core.ts'
+import { CoreError, readScopedFile, within } from './core.ts'
 import type { CoreOffice } from './core.ts'
+import { sha256 } from './files.ts'
 import type { OfficeMaterial } from './engine.ts'
 
 export interface OfficeAttachmentRef {

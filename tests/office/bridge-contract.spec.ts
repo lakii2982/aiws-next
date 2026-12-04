@@ -1,3 +1,4 @@
+import { schedulePass } from './schedule-pass.ts'
 import { access, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -312,13 +313,13 @@ it('consumes the first authenticated mock Bridge batch in flight and replays the
       step('preview', { workFor: formal, checkpointInputs: [{ stepId: 'produce', key: 'proof', covered: ['B'] }], outputs: [{ key: 'table', kind: 'text' }] }),
       step('formal', { dependencies: ['produce'], inputs: [{ stepId: 'produce', key: 'proof' }], outputs: [{ key: 'table', kind: 'text' }] }),
     ] })
-    const started = await engine.dispatch(task.id)
+    const started = await schedulePass(engine, task.id)
     const source = started.steps.find(node => node.spec.id === 'produce')!.attempts[0]!
     expect(source).toMatchObject({ state: 'accepted', dispatch: { requiresCheckpoints: true } })
     expect(started.workVersions).toBeUndefined()
     await writeFile(join(files.attempt(source.dispatch.identity), 'bridge-state', 'status'), 'running')
-    await engine.reconcile(task.id)
-    const working = await engine.dispatch(task.id)
+    await schedulePass(engine, task.id, { launch: false })
+    const working = await schedulePass(engine, task.id)
     expect(working.steps.find(node => node.spec.id === 'produce')?.attempts.at(-1)?.state).toBe('running')
     expect(working.steps.find(node => node.spec.id === 'formal')?.attempts).toEqual([])
     const [version] = currentWorkVersions(working)
@@ -328,7 +329,7 @@ it('consumes the first authenticated mock Bridge batch in flight and replays the
     const receipt = JSON.parse(await readFile(receiptPath, 'utf8'))
     expect(receipt).toMatchObject({ recorded: true, eventId: 'first', disposition: 'candidate' })
     bridge = create()
-    const replay = await engine.reconcile(task.id)
+    const replay = await schedulePass(engine, task.id, { launch: false })
     expect(replay.workVersions?.filter(entry => entry.artifact.attemptId === source.dispatch.identity.attemptId)).toHaveLength(1)
     expect(JSON.parse(await readFile(receiptPath, 'utf8'))).toEqual(receipt)
   })

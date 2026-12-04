@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, forwardRef, useEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 import type { FlowEvidence, FlowFile, FlowMaterial } from './contract.ts'
 
 export type OpenFile = (id: string, signal: AbortSignal) => Promise<boolean>
@@ -33,64 +33,88 @@ export function formatTime(timestamp: string): string {
   return Number.isFinite(date.valueOf()) ? date.toLocaleString() : timestamp
 }
 
+export function Details({ summary, open, children }: { summary: ReactNode; open?: boolean; children: ReactNode }) {
+  return <details open={open}><summary>{summary}</summary>{children}</details>
+}
+
+export function Records({ ordered, children }: { ordered?: boolean; children: ReactNode }) {
+  const List = ordered ? 'ol' : 'ul'
+  return <List className="aiws-office-records">{children}</List>
+}
+
+export function Timestamp({ at }: { at: string }) {
+  return <time dateTime={at}>{formatTime(at)}</time>
+}
+
+export const Button = forwardRef<HTMLButtonElement, ComponentPropsWithoutRef<'button'>>(function Button({ type = 'button', ...props }, ref) {
+  return <button className="aiws-office-button" type={type} ref={ref} {...props} />
+})
+
+export function Muted(props: ComponentPropsWithoutRef<'p'>) {
+  return <p className="aiws-office-muted" {...props} />
+}
+
+export function Notice(props: ComponentPropsWithoutRef<'p'>) {
+  return <p className="aiws-office-notice" {...props} />
+}
+
+export function Facts({ entries, coverage }: { entries: readonly (readonly [string, ReactNode])[]; coverage?: boolean }) {
+  const facts = entries.filter(([, value]) => value !== undefined)
+  if (!facts.length) return null
+  return <dl className={coverage ? 'aiws-office-facts aiws-office-coverage' : 'aiws-office-facts'}>
+    {facts.map(([label, value]) => <Fragment key={label}><dt>{label}</dt><dd>{value}</dd></Fragment>)}
+  </dl>
+}
+
+const OPEN_FAILED = '无法在本机打开此文件。'
+
 function OpenFileButton({ file, openFile }: { file: FlowFile; openFile: OpenFile }) {
   const operation = useRef<AbortController>()
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string>()
+  const [{ busy, error }, setFeedback] = useState<{ busy?: boolean; error?: string }>({})
   useEffect(() => () => { operation.current?.abort() }, [])
   async function open() {
     if (operation.current) return
     const request = new AbortController()
     operation.current = request
-    setBusy(true)
-    setError(undefined)
+    setFeedback({ busy: true })
     try {
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(12_000)])
-      if (!await openFile(file.id, signal)) throw new Error('无法在本机打开此文件。')
+      if (!await openFile(file.id, signal)) throw new Error(OPEN_FAILED)
       signal.throwIfAborted()
+      setFeedback({})
     } catch (failure) {
-      if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : '无法在本机打开此文件。')
+      if (!request.signal.aborted) setFeedback({ error: failure instanceof Error ? failure.message : OPEN_FAILED })
     } finally {
-      if (!request.signal.aborted) setBusy(false)
       operation.current = undefined
     }
   }
   return <div>
-    <button type="button" className="aiws-office-button" disabled={busy} aria-label={`打开文件 ${file.name}`}
-      onClick={() => { void open() }}>{busy ? '正在打开…' : '打开文件'}</button>
+    <Button disabled={busy} aria-label={`打开文件 ${file.name}`} onClick={open}>{busy ? '正在打开…' : '打开文件'}</Button>
     {error && <p role="alert">{error}</p>}
   </div>
 }
 
 export function FileList({ files, openFile }: { files: FlowFile[]; openFile: OpenFile }) {
-  return <ul className="aiws-office-records">{files.map(file => <li key={file.id}>
+  return <Records>{files.map(file => <li key={file.id}>
     <strong>{file.name}</strong>
     {file.version && <span>版本 <code>{file.version}</code></span>}
     {file.sha256 && <span>SHA-256 <code>{file.sha256}</code></span>}
     {file.path && <><span>位置 <code>{file.path}</code></span><OpenFileButton file={file} openFile={openFile} /></>}
-  </li>)}</ul>
+  </li>)}</Records>
 }
 
 export function CoverageDetails({ covered, evidence, pending }: FlowEvidence) {
-  const facts = [
-    { label: '覆盖范围', values: covered },
-    { label: '来源证据', values: evidence },
-    { label: '待核', values: pending },
-  ].filter(fact => fact.values.length > 0)
-  if (!facts.length) return null
-  return <dl className="aiws-office-facts aiws-office-coverage">
-    {facts.map(({ label, values }) => <div key={label}>
-      <dt>{label}</dt><dd><ul>{values.map((value, index) => <li key={index}>{value}</li>)}</ul></dd>
-    </div>)}
-  </dl>
+  const entries = [['覆盖范围', covered], ['来源证据', evidence], ['待核', pending]] as const
+  return <Facts coverage entries={entries.map(([label, values]) => [label, values.length
+    ? <ul>{values.map((value, index) => <li key={index}>{value}</li>)}</ul> : undefined])} />
 }
 
 export function MaterialList({ materials }: { materials: FlowMaterial[] }) {
-  return <ul className="aiws-office-records">{materials.map((material, index) => <li key={`${material.id}/${index}`}>
+  return <Records>{materials.map((material, index) => <li key={`${material.id}/${index}`}>
     <strong>{material.name}</strong>
     <span>{sources[material.source] ?? material.source} · {statusLabel(material.state)}{material.superseded && ' · 历史版本'}</span>
     {material.version && <span>版本 <code>{material.version}</code></span>}
     {material.reference && <span>来源 <code>{material.reference}</code></span>}
     {material.reason && <span>{material.reason}</span>}
-  </li>)}</ul>
+  </li>)}</Records>
 }

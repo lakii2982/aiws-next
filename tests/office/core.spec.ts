@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { bundledCore } from '../../src/office/components.ts'
-import { CoreError, CoreMcpTransport, CoreOffice, sha256 } from '../../src/office/core.ts'
+import { CoreError, CoreMcpTransport, CoreOffice } from '../../src/office/core.ts'
 import type { CoreTransport } from '../../src/office/core.ts'
 import type { OfficeTask, StepSpec } from '../../src/office/engine.ts'
+import { sha256 } from '../../src/office/files.ts'
 import { OfficeHost } from '../../src/office/host.ts'
 import { OfficeMaterials } from '../../src/office/materials.ts'
 
@@ -134,7 +135,8 @@ describe('Core office adapter', () => {
       scope: { project_ids: [project.project_id] } }
     const path = join(jobs, 'job.json')
     await writeFile(path, JSON.stringify(job))
-    const core = new CoreOffice<typeof state>({ workspace, launcher: join(workspace, 'missing') })
+    const remote = vi.spyOn(CoreMcpTransport.prototype, 'call').mockRejectedValue(new CoreError('ENTRY_UNAVAILABLE', 'Core unavailable'))
+    const core = new CoreOffice<typeof state>({ workspace })
     try {
       await expect(core.flowSession(opened.sessionId)).resolves.toMatchObject({ ...work, legacy: false, state: undefined })
       const latest = { ...state, revision: 2 }
@@ -146,7 +148,7 @@ describe('Core office adapter', () => {
       await expect(core.flowSession(opened.sessionId)).rejects.toMatchObject({ code: 'ENTRY_UNAVAILABLE' })
       await writeFile(bindingFile, JSON.stringify({ ...binding, project_ids: [alternative.project_id] }))
       await expect(core.flowSession(opened.sessionId)).rejects.toMatchObject({ code: 'ENTRY_UNAVAILABLE' })
-    } finally { core.close() }
+    } finally { remote.mockRestore(); core.close() }
   })
 
   it('keeps candidate discovery read-only and recovers a compact receipt and a lost binding', async () => {
@@ -312,15 +314,11 @@ describe('Core office adapter', () => {
   })
 })
 
-const cli = process.env.AIWS_TEST_CORE_CLI
-const mcp = process.env.AIWS_TEST_CORE_MCP
-const lockedCore = process.env.AIWS_OFFICE_TEST_LOCKED === '1'
-it.skipIf(!lockedCore && (!cli || !mcp))('uses the selected Core MCP release in an isolated workspace', { timeout: 60_000 }, async () => {
+it.skipIf(process.env.AIWS_OFFICE_TEST_LOCKED !== '1')('uses the bundled Core MCP in an isolated workspace', { timeout: 60_000 }, async () => {
   const root = await fixture()
   const workspace = join(root, 'Workspace')
-  if (lockedCore) await exec(process.execPath, [bundledCore, '--workspace', workspace, 'init'])
-  else await exec(cli!, ['--workspace', workspace, 'init'])
-  const transport = new CoreMcpTransport(lockedCore ? bundledCore : mcp!, workspace, 20_000)
+  await exec(process.execPath, [bundledCore, '--workspace', workspace, 'init'])
+  const transport = new CoreMcpTransport(workspace, 20_000)
   const core = new CoreOffice({ workspace, transport })
   const task: OfficeTask = { ...state, phase: 'awaiting-authorization', requestId: opened.requestId, sessionId: opened.sessionId,
     materials: [], materialHistory: [], steps: [], planHistory: [], receipts: [] }

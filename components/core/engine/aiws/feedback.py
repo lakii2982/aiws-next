@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import importlib.metadata
 import json
 import os
 import platform
 import re
 import shutil
 import subprocess
+from pathlib import Path
 from urllib.parse import urlencode
 
 from .core import Error, atomic, now, put_json
@@ -61,8 +61,10 @@ def one_line(value, name, limit, required=True):
 
 def framework_version():
     try:
-        return importlib.metadata.version('aiws')
-    except importlib.metadata.PackageNotFoundError:
+        manifest = Path(__file__).resolve().parents[4] / 'package.json'
+        package = json.loads(manifest.read_text(encoding='utf-8'))
+        return package['version']
+    except (OSError, ValueError, KeyError, TypeError):
         return 'unknown'
 
 

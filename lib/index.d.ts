@@ -6,216 +6,6 @@ import { Context } from "@deepseek-ai/cordis";
 import { Session, SessionId, UserMessage } from "@deepseek-ai/dsh-session";
 import { Agent } from "@deepseek-ai/dsh-agent";
 import { FileAttachmentRef, ImageAttachmentRef } from "@deepseek-ai/dsh-attachment";
-//#region src/office-client/contract.d.ts
-/** Only the user-visible projection crosses the desktop transport. */
-type TaskSnapshot = {
-  sessionId: string;
-} & ({
-  state: 'unbound';
-} | {
-  state: 'awaiting-project';
-  message?: string;
-  projects: {
-    id: string;
-    name: string;
-  }[];
-  materials: FlowMaterial[];
-} | {
-  state: 'unsupported';
-  message?: string;
-} | {
-  state: 'bound';
-  task: FlowTask;
-});
-interface FlowTask {
-  id: string;
-  projectId: string;
-  projectName?: string;
-  title: string;
-  revision: number;
-  phase: string;
-  waiting?: string;
-  planRevision?: number;
-  planReason?: string;
-  planHistory: {
-    revision: number;
-    reason?: string;
-    stepIds: string[];
-  }[];
-  materials: FlowMaterial[];
-  steps: FlowStep[];
-  workResults?: FlowWorkResult[];
-  deliveries: {
-    id: string;
-    grade: 'draft' | 'formal';
-    state: string;
-    at?: string;
-    files: FlowFile[];
-    review?: string;
-    pending?: string[];
-    reason?: string;
-    conversationId?: string;
-  }[];
-}
-interface FlowWorkResult {
-  key: string;
-  title: string;
-  priority?: boolean;
-  stepId?: string;
-  focus?: string;
-  pending?: string[];
-  current?: FlowWorkVersion;
-  history?: FlowWorkVersion[];
-}
-interface FlowEvidence {
-  covered: string[];
-  evidence: string[];
-  pending: string[];
-}
-interface FlowWorkVersion extends FlowEvidence {
-  id: string;
-  file: FlowFile;
-  at?: string;
-  reason?: string;
-  stepId?: string;
-}
-interface FlowCheckpoint extends FlowEvidence {
-  id: string;
-  at?: string;
-  summary?: string;
-  file?: FlowFile;
-}
-interface FlowMaterial {
-  id: string;
-  name: string;
-  source: string;
-  reference?: string;
-  state: string;
-  version?: string;
-  reason?: string;
-  superseded?: boolean;
-}
-interface FlowFile {
-  id: string;
-  name: string;
-  version?: string;
-  sha256?: string;
-  path?: string;
-}
-interface FlowStep {
-  id: string;
-  title: string;
-  role: string;
-  state: string;
-  requestedAgentId?: string;
-  plannedAgent: string;
-  requested?: FlowRunConfiguration;
-  dependencies: string[];
-  checkpointDependencies?: string[];
-  inputs: {
-    name: string;
-    version?: string;
-    state?: string;
-  }[];
-  attempts: FlowAttempt[];
-  retryOf?: string;
-  supersededBy?: string;
-  historical?: boolean;
-  reason?: string;
-  instruction?: string;
-}
-interface FlowAttempt {
-  selectionReason?: string;
-  routeReason?: string;
-  id: string;
-  state: string;
-  runId?: string;
-  agent?: string;
-  protocol?: string;
-  requested?: FlowRunConfiguration;
-  actualConfig?: FlowRunConfiguration;
-  claimedAt?: string;
-  submittedAt?: string;
-  acceptedAt?: string;
-  startedAt?: string;
-  observedAt?: string;
-  sourceReadIssues?: {
-    sourceId: string;
-    viewId: string;
-    offset: number;
-    at: string;
-    code: string;
-    message: string;
-    mismatches?: number;
-    retryAfterMs?: number;
-  }[];
-  endedAt?: string;
-  cancelable?: boolean;
-  reason?: string;
-  summary?: string;
-  troubleshooting?: {
-    error: string;
-    recovery: string;
-    impact: string;
-  }[];
-  files: FlowFile[];
-  checkpoints?: FlowCheckpoint[];
-  review?: {
-    verdict: string;
-    version?: string;
-    issues: {
-      item: string;
-      evidence?: string;
-      action?: string;
-    }[];
-    coverage?: {
-      scope: string;
-      findings: {
-        versionId: string;
-        locator: string;
-      }[];
-      gaps?: string[];
-    }[];
-  };
-}
-interface FlowRunConfiguration {
-  adapter?: 'dsh' | 'bridge';
-  agentId?: string;
-  modelProvider?: string;
-  model?: string;
-  reasoningEffort?: string;
-  evidence?: string;
-  verifiedAt?: string;
-  verificationStage?: 'before_prompt';
-}
-interface OfficeAgent {
-  id: string;
-  name: string;
-  capabilities: string[];
-  workTags?: string[];
-  executionConfigurations?: {
-    provider: string;
-    model: string;
-    reasoningEffort: string;
-  }[];
-  checkpoints?: 1;
-  fileCapabilities?: {
-    capability: string;
-    evidenceId: string;
-  }[];
-  enabled: boolean;
-  available: boolean;
-  protocol?: string;
-  preferredProtocol?: string;
-  check?: {
-    state: 'connected' | 'unavailable' | 'unverified';
-    at: string;
-    protocol?: string;
-    version?: string;
-    message?: string;
-  };
-}
-//#endregion
 //#region src/office/base-view.d.ts
 declare const baseViewSource: z.ZodObject<{
   id: z.ZodString;
@@ -586,6 +376,172 @@ interface OfficeArtifacts {
   check(artifact: OfficeArtifact): Promise<boolean>;
 }
 //#endregion
+//#region src/office-client/contract.d.ts
+/** Only the user-visible projection crosses the desktop transport. */
+type TaskSnapshot = {
+  sessionId: string;
+} & ({
+  state: 'unbound';
+} | {
+  state: 'awaiting-project';
+  message?: string;
+  projects: {
+    id: string;
+    name: string;
+  }[];
+  materials: FlowMaterial[];
+} | {
+  state: 'unsupported';
+  message?: string;
+} | {
+  state: 'bound';
+  task: FlowTask;
+});
+interface FlowTask extends Pick<OfficeTask, 'id' | 'projectId' | 'revision'> {
+  projectName?: string;
+  title: string;
+  phase: string;
+  waiting?: string;
+  planRevision?: number;
+  planReason?: string;
+  planHistory: (Pick<PlanVersion, 'revision' | 'stepIds'> & {
+    reason?: string;
+  })[];
+  materials: FlowMaterial[];
+  steps: FlowStep[];
+  workResults?: FlowWorkResult[];
+  deliveries: {
+    id: string;
+    grade: 'draft' | 'formal';
+    state: string;
+    at?: string;
+    files: FlowFile[];
+    review?: string;
+    pending?: string[];
+    reason?: string;
+    conversationId?: string;
+  }[];
+}
+interface FlowWorkResult {
+  key: string;
+  title: string;
+  priority?: boolean;
+  stepId?: string;
+  focus?: string;
+  pending?: string[];
+  current?: FlowWorkVersion;
+  history?: FlowWorkVersion[];
+}
+type FlowEvidence = Pick<OfficeWorkVersion, 'covered' | 'evidence' | 'pending'>;
+interface FlowWorkVersion extends FlowEvidence {
+  id: string;
+  file: FlowFile;
+  at?: string;
+  reason?: string;
+  stepId?: string;
+}
+interface FlowCheckpoint extends FlowEvidence {
+  id: string;
+  at?: string;
+  summary?: string;
+  file?: FlowFile;
+}
+interface FlowMaterial {
+  id: string;
+  name: string;
+  source: string;
+  reference?: string;
+  state: string;
+  version?: string;
+  reason?: string;
+  superseded?: boolean;
+}
+interface FlowFile {
+  id: string;
+  name: string;
+  version?: string;
+  sha256?: string;
+  path?: string;
+}
+interface FlowStep extends Pick<StepSpec, 'id' | 'title' | 'dependencies'> {
+  role: string;
+  state: string;
+  requestedAgentId?: string;
+  plannedAgent: string;
+  requested?: FlowRunConfiguration;
+  checkpointDependencies?: string[];
+  inputs: {
+    name: string;
+    version?: string;
+    state?: string;
+  }[];
+  attempts: FlowAttempt[];
+  retryOf?: string;
+  supersededBy?: string;
+  historical?: boolean;
+  reason?: string;
+  instruction?: string;
+}
+type AttemptRecord = Partial<Pick<Attempt, 'claimedAt' | 'submittedAt' | 'acceptedAt' | 'observedAt' | 'endedAt' | 'sourceReadIssues' | 'troubleshooting' | 'reason' | 'summary'>>;
+interface FlowAttempt extends AttemptRecord, Partial<Pick<ActualRun, 'runId' | 'startedAt'>> {
+  selectionReason?: string;
+  routeReason?: string;
+  id: string;
+  state: string;
+  agent?: string;
+  protocol?: string;
+  requested?: FlowRunConfiguration;
+  actualConfig?: FlowRunConfiguration;
+  cancelable?: boolean;
+  files: FlowFile[];
+  checkpoints?: FlowCheckpoint[];
+  review?: {
+    verdict: string;
+    version?: string;
+    issues: {
+      item: string;
+      evidence?: string;
+      action?: string;
+    }[];
+    coverage?: (Pick<CoverageFinding, 'findings' | 'gaps'> & {
+      scope: string;
+    })[];
+  };
+}
+interface FlowRunConfiguration extends Partial<Pick<ActualRun, 'agentId' | 'modelProvider' | 'model' | 'reasoningEffort'>> {
+  adapter?: 'dsh' | 'bridge';
+  evidence?: string;
+  verifiedAt?: string;
+  verificationStage?: 'before_prompt';
+}
+interface OfficeAgent {
+  id: string;
+  name: string;
+  capabilities: string[];
+  workTags?: string[];
+  executionConfigurations?: {
+    provider: string;
+    model: string;
+    reasoningEffort: string;
+  }[];
+  checkpoints?: 1;
+  fileCapabilities?: {
+    capability: string;
+    evidenceId: string;
+  }[];
+  enabled: boolean;
+  available: boolean;
+  protocol?: string;
+  preferredProtocol?: string;
+  check?: {
+    state: 'connected' | 'unavailable' | 'unverified';
+    at: string;
+    protocol?: string;
+    version?: string;
+    message?: string;
+  };
+}
+//#endregion
 //#region src/office/files.d.ts
 type FilePreview = {
   byteLength: number;
@@ -729,10 +685,7 @@ type CoreOpenResult = {
 };
 interface CoreOfficeOptions {
   workspace: string;
-  launcher?: string;
   transport?: CoreTransport;
-  leaseRoot?: string;
-  leaseToken?: (jid: string) => string | undefined | Promise<string | undefined>;
 }
 interface OfficeRecord {
   id: string;
@@ -932,8 +885,6 @@ declare class NativeOffice {
 //#region src/office/host.d.ts
 interface OfficeConfig {
   workspaceRoot?: string;
-  launcher?: string;
-  bridgeServer?: string;
   materialRoots?: string[];
 }
 interface ToolSpec<S extends z.ZodType = z.ZodType> {
@@ -1012,13 +963,9 @@ declare const name = "aiws-next";
 declare const inject: string[];
 declare const Config: s<Schemastery.ObjectS<NoInfer<{
   workspaceRoot: s<string, string, "plain">;
-  launcher: s<string, string, "plain">;
-  bridgeServer: s<string, string, "plain">;
   materialRoots: s<string[], string[], "plain">;
 }>>, Schemastery.ObjectT<NoInfer<{
   workspaceRoot: s<string, string, "plain">;
-  launcher: s<string, string, "plain">;
-  bridgeServer: s<string, string, "plain">;
   materialRoots: s<string[], string[], "plain">;
 }>>, "plain">;
 declare module '@deepseek-ai/dsh-typert-protocol' {

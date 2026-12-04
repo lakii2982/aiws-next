@@ -1,7 +1,7 @@
 import { execFile as execFileCallback } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -149,11 +149,11 @@ async function update(args) {
   }
 }
 
-function readOptions(args) {
+export function readOptions(args, help = usage) {
   const options = {}
   for (let index = 0; index < args.length; index += 2) {
     const key = args[index]
-    invariant(key?.startsWith('--') && args[index + 1], usage)
+    invariant(key?.startsWith('--') && args[index + 1], help)
     options[key.slice(2)] = args[index + 1]
   }
   return options

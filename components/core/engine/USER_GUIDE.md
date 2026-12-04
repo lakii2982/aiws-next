@@ -1,10 +1,12 @@
 # 日常使用
 
-以下 CLI 示例在 `aiws_core/` 下执行，默认操作同级 `Workspace/`。项目和任务编号以工具实际返回为准。还没有项目时，先运行 `./aiws project create --name '个人知识整理'`。
+已有工作区可直接在 DSH 中设为 AI Workspace NEXT 的 `workspaceRoot`。首次使用时先初始化工作区，再打开「AI Workspace 工作主控」交办。[安装与工作区初始化](../../../README.md#连接工作区)
+
+以下 CLI 示例用于维护插件的工作区。在仓库根目录执行，先将 `AIWS_WORKSPACE` 设为对应工作区的绝对路径。项目和任务编号以工具返回为准。还没有项目时，运行 `pnpm core project create --name '个人知识整理'`。
 
 ## 主动上下文与项目 Git
 
-在项目范围内运行 `./aiws call initialize_project_git --params '{"project_id":"PRJ-0001"}'` 启用项目独立版本库。框架源码仓库不承载业务文件；无远端也可使用。
+运行 `pnpm core call initialize_project_git --params '{"project_id":"PRJ-0001"}'` 启用项目独立版本库。框架源码仓库不承载业务文件；无远端也可使用。
 
 Agent 开始工作先定位并恢复已有任务。resume_job/resume_session 直接返回当前任务的工作位置、检查点和下一步。默认接续会限制记忆条目数量，并在 `memory.resume_budget` 明示总数与省略数，`progress` 保留主稿与未完事项，`attention` 优先显示待审和阻塞计数。需要完整项目概览或按意图查资料时，再调用 prepare_work_context(jid=..., intent='选型 维护')。未启用 Git 的项目仍可恢复进度，但不会被标为已检查资料版本。
 
@@ -19,8 +21,8 @@ Agent 开始工作先定位并恢复已有任务。resume_job/resume_session 直
 长期有效的知识用记忆条目保存，沿用 Claude 的记忆方式：`记忆/条目/` 下一条记忆一个 Markdown 文件，`记忆/MEMORY.md` 是索引。类型分为 user（用户角色与长期偏好）、feedback（对工作方式的纠正与已确认做法）、project（无法从资料推导的目标与约束）、reference（外部资源指针）。开始工作时先看 prepare_work_context 返回的 `memory_notes` 索引，按描述只读取相关条目，不全量加载。写入用 save_memory_note；更新或删除前先 read_memory_note，并带当前 hash。索引由核心按文件重建，手改 `MEMORY.md` 不会改变实际记忆。时间线记忆记录任务内的决定演进，记忆条目记录跨任务长期有效的事实，两者不互相替代。决定先写时间线并保留来源；需要跨任务记住时再蒸馏成记忆，`source` 写 `event:<事件ID>`，同一事实不重复叙述。
 
 ```sh
-./aiws call list_memory_notes --params '{"project_id":"PRJ-0001"}'
-./aiws call save_memory_note --params '{"project_id":"PRJ-0001","name":"report-style","description":"用户偏好要点式汇报","type":"feedback","content":"# 汇报用要点\n\n**Why:** 用户在手机上阅读。\n\n**How to apply:** 交付前压缩长段落。"}'
+pnpm core call list_memory_notes --params '{"project_id":"PRJ-0001"}'
+pnpm core call save_memory_note --params '{"project_id":"PRJ-0001","name":"report-style","description":"用户偏好要点式汇报","type":"feedback","content":"# 汇报用要点\n\n**Why:** 用户在手机上阅读。\n\n**How to apply:** 交付前压缩长段落。"}'
 ```
 
 Git 版本与工作区以磁盘已保存内容为准。ignored 文件、嵌套仓库和不能解析的附件不会被宣称已读。普通 clone/push 不完整携带 AIWS 自定义 refs，完整迁移应使用工作空间私有备份，备份包含已注册项目的 Git 目录与任务状态。
@@ -34,12 +36,12 @@ get_project_overview 提供任务分组与成果、问题、下一步；不会�
 原件放在项目的资料目录。公司知识放已确认企业事实；专业知识放方法与模板；工作草稿不进入默认检索。当前不自动判断事实是否过期，引用时必须核查生效日期、批准状态和冲突版本。
 
 ```sh
-./aiws project list
-./aiws index update
-./aiws search --project PRJ-0001 --query '验收'
-./aiws source read --params '{"source_id":"用搜索返回值替换","scope":{"include_company":false,"include_professional":false,"project_ids":["PRJ-0001"],"topic_ids":[]}}'
-./aiws job list
-./aiws job resume --params '{"jid":"JOB-0001"}'
+pnpm core project list
+pnpm core index update
+pnpm core search --project PRJ-0001 --query '验收'
+pnpm core source read --params '{"source_id":"用搜索返回值替换","scope":{"include_company":false,"include_professional":false,"project_ids":["PRJ-0001"],"topic_ids":[]}}'
+pnpm core job list
+pnpm core job resume --params '{"jid":"JOB-0001"}'
 ```
 
 检索返回原路径、段落/表格/单元格/页码和文件指纹。索引有失败清单时应先处理，不能把无命中解释成无事实。扫描 PDF 提示 OCR 受限；DOC/XLS 提示人工另存；公式显示缓存状态，不计算或保证缓存新鲜。
@@ -94,7 +96,7 @@ get_project_overview 提供任务分组与成果、问题、下一步；不会�
 - 直接改系统维护列会触发REMOTE_DRIFT。应使用update_project/checkpoint_job；界面隐藏系统列不等于访问权限隔离。
 - backup保存本地文件与任务缓存；restore校验文件后默认恢复为离线本地快照，不自动成为远端写入者。
 - rollback_feishu先回读远端最新任务再切回本地；保留远端记录。migrate_feishu可再次逐项验证并启用。不要手工切配置冒充迁移。
-- 既有MCP进程在升级时应重启以刷新工具签名；新服务每次操作运行当前CLI逻辑，避免长期进程保留旧写入规则。
+- 在 DSH 的插件市场更新 AI Workspace NEXT，并按桌面提示重启以加载新版 Core。
 
 ### 日期时间填报规范
 
