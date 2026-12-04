@@ -8,7 +8,7 @@ export interface WorkGraphLedger<T> {
   agents: Record<string, WorkAgent>
   /** Conversation intake stays local to the controller and survives a desktop restart. */
   intake?: Record<string, unknown>
-  sessions?: Record<string, {jid: string; projectId: string; messageId?: string}>
+  sessions?: Record<string, {jid: string; projectId: string; messageId?: string; inputMessageId?: string}>
 }
 
 export interface WorkAgent {

@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { captureCurrentSessionInventory } from './session-inventory.ts'
+import { importSessionInputs, type InputAttachment } from './session-inputs.ts'
 import { archiveConfirmation, archiveSelectionLimit, SessionArchive } from './session-archive.ts'
 import { z } from 'zod'
 export const WORK_CONTROLLER_PRESET = 'aiws-next-work-controller'
@@ -63,15 +64,17 @@ interface ChildRun {
 interface HumanRequest {
   id: string
   text: string
+  attachments: InputAttachment[]
 }
-/** The model's tool arguments are suggestions.  Only a human message may choose a project or task. */
-function latestHumanRequest(controller: Agent): HumanRequest | undefined {
+/** The model's tool arguments are suggestions. Only a human message may choose a project or provide material. */
+function humanRequest(controller: Agent, id?: string): HumanRequest | undefined {
   const event = controller.session.snapshotEvents().slice().reverse().find(event => {
-    return event.type === 'user/message' && ['aiws-next','user'].includes(event.data.source.kind)
+    return event.type === 'user/message' && (id === undefined || String(event.data.id) === id)
   })
   if (!event || event.type !== 'user/message' || event.data.source.kind !== 'user') return undefined
   const text = event.data.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
-  return text ? {id:String(event.data.id),text} : undefined
+  const attachments = event.data.content.filter(block => block.type === 'file' || block.type === 'image')
+  return text || attachments.length ? {id:String(event.data.id),text,attachments} : undefined
 }
 
 function selectionText(text: string) {
@@ -161,12 +164,37 @@ export class LocalWorkMode {
       tool({
         name: 'work_read_source',
         description: '只读核对已绑定项目的资料或任务过程材料，返回正文和版本哈希。',
-        schema: z.object({jid: text, ref: text}).strict(),
-        execute: async ({jid,ref}) => {
+        schema: z.object({jid: text, ref: text, offset:z.number().int().nonnegative().optional().describe('继续读取时填上一页的 next_offset')}).strict(),
+        execute: async ({jid,ref,offset}) => {
           const {bound} = await this.workFor(controller, jid)
-          if (ref.startsWith('资料/') && bound.projectDir) return this.workspace.readArtifact(bound.projectDir,ref)
-          if (ref.startsWith('过程材料/')) return this.workspace.readArtifact(bound.jobDir,ref)
+          if (ref.startsWith('资料/') && bound.projectDir) return this.workspace.readArtifact(bound.projectDir,ref,offset)
+          if (ref.startsWith('过程材料/')) return this.workspace.readArtifact(bound.jobDir,ref,offset)
           throw new Error('请选择当前项目资料或本任务过程材料')
+        },
+      }),
+      tool({
+        name: 'work_import_inputs',
+        description: '导入当前真人工作消息提供的 DSH 正式附件或 @绝对文件路径。先在本轮用 work_open 核对任务，仅传已打开的 jid。成功项返回过程材料 ref 可用于读回和派工；逐项报告失败原因。只复制明确提交的普通文件。',
+        schema: z.object({jid: text}).strict(),
+        execute: async ({jid}, signal) => {
+          const work = await this.workFor(controller, jid)
+          const current = humanRequest(controller)
+          const receipt = this.graph.preferredProject(controller.id)
+          if (!current || !receipt || receipt.messageId !== current.id ||
+              receipt.jid !== work.jid || receipt.projectId !== work.bound.projectId) {
+            return {status:'needs_open', next:'请对当前真人消息先用 work_open 核对工作归属，再导入本条消息指定的材料。'}
+          }
+          const source = receipt.inputMessageId ? humanRequest(controller, receipt.inputMessageId) : current
+          if (!source) return {status:'needs_inputs', next:'原工作消息已无法核验，请重新上传或引用需要用到的文件。'}
+          const assertCurrent = () => {
+            if (signal.aborted || this.closed || this.ctx.agents.get(controller.id) !== controller ||
+                this.controllerWorks.get(controller.id) !== work || humanRequest(controller)?.id !== current.id ||
+                controller.inbox?.nextStep?.some(message => message.source.kind === 'user') ||
+                controller.inbox?.nextTurn?.some(message => message.source.kind === 'user')) {
+              throw new Error('当前消息或任务绑定已变化，请先核对最新工作归属')
+            }
+          }
+          return importSessionInputs(work.bound.jobDir, source.text, source.attachments, controller.ctx.get('attachments'), signal, assertCurrent)
         },
       }),
       tool({
@@ -283,11 +311,11 @@ export class LocalWorkMode {
       }),
       tool({
         name: 'work_inspect',
-        description: '只读检查一个已完成节点的登记产物并记录观察到的 SHA-256，供后续验收使用。',
-        schema: z.object({ jid: text, node_id: nodeId }).strict(),
+        description: '逐页核对已完成节点的登记产物。最后一项带 next_cursor 时用同一节点和该 cursor 继续；读完全部内容后可验收。',
+        schema: z.object({ jid:text, node_id:nodeId, cursor:z.string().max(150).optional() }).strict(),
         execute: async args => {
           const work = await this.workFor(controller, args.jid)
-          return this.coordinator.inspect(work.bound, args.node_id)
+          return this.coordinator.inspect(work.bound, args.node_id, args.cursor, controller.id)
         },
       }),
       tool({
@@ -395,7 +423,7 @@ export class LocalWorkMode {
   }
 
   private async intake(controller: Agent, args: { project?: string; jid?: string; new_task?: boolean }) {
-    const human = latestHumanRequest(controller)
+    const human = humanRequest(controller)
     if (!human) return {status:'needs_user_request',next:'等待用户提交一条文字需求后再接单。'}
     const receipt = this.graph.preferredProject(controller.id)
     if (receipt?.messageId === human.id) {
@@ -406,7 +434,9 @@ export class LocalWorkMode {
     const stored = this.graph.pendingIntake(controller.id)
     const recovered = stored?.choices.session_binding ? await this.restoreAfterSelection(controller, stored) : undefined
     const selected = stored && recovered ? exactSelection(human, stored) : undefined
-    if (stored && recovered && replaysSelection(human, stored, recovered, selected)) return this.openedWork(controller, recovered.bound, human.id)
+    if (stored && recovered && replaysSelection(human, stored, recovered, selected)) {
+      return this.openedWork(controller, recovered.bound, human.id, stored.request.id)
+    }
     // Replaying a choice for a different project or task still belongs to the original intake.
     const pending = recovered && !selected ? undefined : stored
     const jobIds = idMatches(human.text, /\bJOB-\d+\b/gi)
@@ -422,7 +452,7 @@ export class LocalWorkMode {
     const sameMessage = pending?.request.id === human.id
     const confirmedEmptyProject = sameMessage && pending?.choices.reason === 'no_task' && args.new_task && project
     if (sameMessage && !confirmedEmptyProject) return this.selectionResponse(pending, pending.choices.reason)
-    const original = pending?.request ?? human
+    const original = pending?.request ?? {id: human.id, text: human.text || '处理当前消息提供的附件'}
     const requestId = requestKey(controller.id, original.id)
     if (jobIds.length > 1 || taskMatches.length > 1 || matches.length > 1 || projectIds.length > 1) {
       const reason = jobIds.length > 1 || taskMatches.length > 1 ? 'multiple_tasks_selected' : 'multiple_projects_selected'
@@ -437,14 +467,20 @@ export class LocalWorkMode {
     if (pending && !jobIds.length && !taskMatches.length && !project) return this.selectionResponse(pending, pending.choices.reason)
     const bound = await this.workspace.open({sessionId:controller.id,intent:original.text,project,jid,requestId,
       newTask: Boolean(project && !jid && args.new_task)})
-    if ('jid' in bound) return this.openedWork(controller, bound, human.id)
+    if ('jid' in bound) {
+      const confirmed = pending && exactSelection(human, pending)
+      const inputMessageId = pending && confirmed &&
+        replaysSelection(human, pending, {jid:bound.jid, controller:controller.id, bound}, confirmed)
+        ? pending.request.id : undefined
+      return this.openedWork(controller, bound, human.id, inputMessageId)
+    }
     const selection = {request: original, choices:bound}
     this.graph.savePendingIntake(controller.id, selection)
     return this.selectionResponse(selection,bound.reason)
   }
 
-  private openedWork(controller: Agent, bound: BoundWork, messageId: string) {
-    this.graph.rememberProject(controller.id, bound.jid, bound.projectId, messageId)
+  private openedWork(controller: Agent, bound: BoundWork, messageId: string, inputMessageId?: string) {
+    this.graph.rememberProject(controller.id, bound.jid, bound.projectId, messageId, inputMessageId !== messageId ? inputMessageId : undefined)
     const current = { jid: bound.jid, controller: controller.id, bound }
     this.track(current)
     this.restoredWorks.set(controller.id, Promise.resolve(current))

@@ -23,6 +23,11 @@ function installedBridge(): string {
   throw new Error('未找到本机 Agent Bridge，请指定 AIWS_AGENT_BRIDGE_SERVER')
 }
 const toolReply = z.object({ isError: z.boolean().optional(), content: z.array(z.object({ type: z.string(), text: z.string().optional() })) })
+class StdioToolRejected extends Error {}
+
+/** The adapter verified the executor was never launched. Transport errors do not carry this guarantee. */
+export class LaunchRejected extends Error {}
+
 export async function callStdioTool(command: string, args: string[], name: string, input: object, env = process.env): Promise<unknown> {
   return await new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'], env, windowsHide: true })
@@ -53,7 +58,8 @@ export async function callStdioTool(command: string, args: string[], name: strin
         } else if (message.id === 2) {
           const reply = toolReply.parse(message.result)
           const body = reply.content.find(item => item.type === 'text')?.text
-          if (reply.isError || !body) throw new Error(body?.slice(0, 500) || '工具未返回结果')
+          if (reply.isError) throw new StdioToolRejected(body?.slice(0, 500) || '工具拒绝请求')
+          if (!body) throw new Error('工具未返回结果')
           settle(undefined, JSON.parse(body))
         }
       } catch (error) { settle(error instanceof Error ? error : new Error(String(error))) }
@@ -87,9 +93,23 @@ export class LocalAgentBridge {
     }))
   }
   async start(agentId: string,prompt: string,cwd: string,title: string) {
-    if (!isAbsolute(cwd)) throw new Error('运行目录需要绝对路径')
-    const data = started.parse(await this.call('delegate_task',{agent:agentId,prompt,cwd,title,timeout_ms:600_000}))
-    return {id:data.task_id,protocol:data.protocol ?? undefined}
+    if (!isAbsolute(cwd)) throw new LaunchRejected('运行目录需要绝对路径')
+    let server: string
+    try { server = this.server || installedBridge() }
+    catch (error) { throw new LaunchRejected(error instanceof Error ? error.message : String(error)) }
+    if (!existsSync(server)) throw new LaunchRejected('未找到本机 Agent Bridge 服务入口')
+    try {
+      const data = started.parse(await callStdioTool(process.execPath, [server], 'delegate_task', {
+        agent:agentId,prompt,cwd,title,timeout_ms:600_000,
+      }))
+      return {id:data.task_id,protocol:data.protocol ?? undefined}
+    } catch (error) {
+      // These Bridge diagnostics are emitted before the detached runner is created.
+      if (error instanceof StdioToolRejected && /^Error: (Unknown agent |"[^"]+" was not found on PATH\.|cwd does not exist: |cwd is not a directory: )/.test(error.message)) {
+        throw new LaunchRejected(error.message)
+      }
+      throw error
+    }
   }
   async inspect(id: string) {
     const data = report.parse(await this.call('task_result',{task_id:id, wait_ms:0}))

@@ -135,4 +135,5 @@ export class CoreWorkGraphs implements WorkGraphs {
   failBeforeLaunch(...args: Args<'failBeforeLaunch'>) { return this.change(args[0], domain => domain.failBeforeLaunch(...args)) }
   confirmStopped(...args: Args<'confirmStopped'>) { return this.change(args[0], domain => domain.confirmStopped(...args)) }
   markRunAwaiting(...args: Args<'markRunAwaiting'>) { return this.change(args[0], domain => domain.markRunAwaiting(...args)) }
+  markRunObserved(...args: Args<'markRunObserved'>) { return this.change(args[0], domain => domain.markRunObserved(...args)) }
 }

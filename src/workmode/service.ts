@@ -21,6 +21,7 @@ export interface RunRecord {
   endedAt?: string
   status: 'running' | 'succeeded' | 'failed'
   error?: string
+  awaiting?: string
 }
 
 /** A retained terminal attempt. Reassignment never deletes an unaccepted candidate. */
@@ -135,10 +136,10 @@ export class WorkGraphService {
 
   agents(): WorkAgent[] { return Object.values(this.ledger().agents) }
 
-  rememberProject(sessionId: string, jid: string, projectId: string, messageId?: string): void {
+  rememberProject(sessionId: string, jid: string, projectId: string, messageId?: string, inputMessageId?: string): void {
     this.mutate(ledger => {
       const sessions = ledger.sessions ?? (ledger.sessions = {})
-      sessions[sessionId] = {jid, projectId, messageId}
+      sessions[sessionId] = {jid, projectId, messageId, ...(inputMessageId ? {inputMessageId} : {})}
       if (ledger.intake) delete ledger.intake[sessionId]
     })
   }
@@ -324,8 +325,9 @@ export class WorkGraphService {
       if (graph.events.some(event => event.dedupeKey === input.outcomeKey)) return structuredClone(graph)
       if (node.run?.id !== runId || node.status !== 'running') throw new WorkGraphError('完成回报不是当前运行')
       if (input.succeeded && (!input.artifacts?.length || input.artifacts.some(artifact => !this.validArtifact(artifact)))) throw new WorkGraphError('成功完成必须含有可核对的产物引用和 SHA-256')
+      this.clearRunAwaiting(graph, node)
       node.status = input.succeeded ? 'succeeded' : 'failed'; node.artifacts = input.artifacts ? structuredClone(input.artifacts) : []; node.run = { ...node.run, protocol: input.actualProtocol ?? node.run.protocol, status: input.succeeded ? 'succeeded' : 'failed', endedAt: this.time(), error: input.error }; node.actualProtocol = node.run.protocol; node.updatedAt = this.time()
-      if (!input.succeeded || graph.events.some(event => event.dedupeKey === `awaiting:${runId}`)) node.reason = input.error
+      if (!input.succeeded) node.reason = input.error
       this.event(graph, input.succeeded ? 'run_succeeded' : 'run_failed', input.succeeded ? '执行产物已回写，等待验收' : input.error ?? '执行失败', input.outcomeKey, nodeId); this.refreshReady(graph)
       return structuredClone(graph)
     })
@@ -463,10 +465,10 @@ export class WorkGraphService {
         throw new WorkGraphError('只能改派未启动的 Bridge 节点或确认失败的执行节点')
       }
       const executor = source ?? node.source
-      if (executor === 'dsh' && (node.source !== 'dsh' || (agentId && agentId !== node.plannedAgent))) {
+      if (executor === 'dsh' && node.source === 'dsh' && agentId && agentId !== node.plannedAgent) {
         throw new WorkGraphError('原生重试沿用当前 DSH 工作步骤和执行者')
       }
-      const agent = agentId ?? (executor === node.source ? node.plannedAgent : undefined)
+      const agent = agentId ?? (executor === node.source ? node.plannedAgent : executor === 'dsh' ? 'DSH 子代理' : undefined)
       if (!agent) throw new WorkGraphError('请指定步骤的执行者')
       if (executor === 'bridge' && (!ledger.agents[agent]?.available || !ledger.agents[agent]?.enabled)) {
         throw new WorkGraphError(`本地代理当前不可派工：${agent}`)
@@ -519,23 +521,47 @@ export class WorkGraphService {
     return this.mutate(ledger => { const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId)
       if (node.status !== 'dispatching' || node.dispatchKey !== dispatchKey) return structuredClone(graph)
       node.status = graph.halt ? 'stopped' : 'failed'; node.reason = detail || graph.halt?.reason || '派工准备失败'; node.updatedAt = this.time()
-      this.event(graph, 'unstarted_run_stopped', node.reason, `halt-unstarted:${dispatchKey}`, nodeId); this.refreshHalt(graph)
+      this.event(graph, graph.halt ? 'unstarted_run_stopped' : 'dispatch_rejected', node.reason, `unstarted:${dispatchKey}`, nodeId); this.refreshHalt(graph)
       return structuredClone(graph) })
   }
 
   confirmStopped(jid: string, nodeId: string, runId: string): WorkGraph {
     return this.mutate(ledger => { const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId)
+      if (node.status === 'stopped' && node.run?.id === runId) return structuredClone(graph)
       if (node.status !== 'stopping' || node.run?.id !== runId) throw new WorkGraphError('停止确认不是当前运行')
+      this.clearRunAwaiting(graph, node)
       node.status = 'stopped'; node.run = { ...node.run, status: 'failed', endedAt: this.time(), error: 'stopped' }; node.updatedAt = this.time(); this.event(graph, 'stop_confirmed', '执行器已确认停止', undefined, nodeId); this.refreshHalt(graph); return structuredClone(graph) })
   }
 
   /** The source adapter disappeared (for example, after host restart), so no new claim is allowed. */
   markRunAwaiting(jid: string, nodeId: string, runId: string, note: string): WorkGraph {
     return this.mutate(ledger => { const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId)
-      if (node.status !== 'running' || node.run?.id !== runId) throw new WorkGraphError('待核对标记不是当前运行')
-      if (node.reason === note) return structuredClone(graph)
-      node.reason = note; node.updatedAt = this.time(); this.event(graph, 'run_awaiting_recovery', note, `awaiting:${runId}`, nodeId)
+      if (!['running', 'stopping'].includes(node.status) || node.run?.id !== runId || node.run.awaiting) return structuredClone(graph)
+      this.clearRunAwaiting(graph, node)
+      node.run.awaiting = note; node.updatedAt = this.time(); this.event(graph, 'run_awaiting_recovery', note, `awaiting:${runId}`, nodeId)
       return structuredClone(graph) })
+  }
+
+  markRunObserved(jid: string, nodeId: string, runId: string): void {
+    this.mutate(ledger => {
+      const graph = this.mustGraph(ledger, jid); const node = this.mustNode(graph, nodeId)
+      if (!['running', 'stopping'].includes(node.status) || node.run?.id !== runId || !this.clearRunAwaiting(graph, node)) return
+      node.updatedAt = this.time()
+      this.event(graph, 'run_recovered', '已重新读到执行器状态', `recovered:${runId}`, nodeId)
+    })
+  }
+
+  private clearRunAwaiting(graph: WorkGraph, node: WorkNode): boolean {
+    if (!node.run) return false
+    if (node.run.awaiting !== undefined) {
+      delete node.run.awaiting
+      return true
+    }
+    const runId = node.run.id
+    const legacy = graph.events.findLast(event => event.nodeId === node.id && event.dedupeKey === `awaiting:${runId}`)
+    if (!legacy || node.reason !== legacy.summary || graph.events.some(event => event.dedupeKey === `recovered:${runId}`)) return false
+    delete node.reason
+    return true
   }
 
   private ledger(): WorkGraphLedger<WorkGraph> { return structuredClone(this.store.snapshot()) }

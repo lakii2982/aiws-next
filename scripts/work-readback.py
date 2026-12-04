@@ -39,6 +39,10 @@ def rows(archive):
                     value = strings[int(value)]
                 elif cell.get("t") == "inlineStr":
                     value = texts(cell, S+"t")
+                formula = cell.find(S+"f")
+                if formula is not None:
+                    expression = "=" + formula.text if formula.text else "共享公式"
+                    value = expression + ("（缓存值：" + value + "）" if value else "（未保存计算结果）")
                 values.append(cell.get("r","")+"="+value)
             if values:
                 yield " | ".join(values)
@@ -50,12 +54,22 @@ with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read()) if sys.argv[1] == "-" e
         lines = (texts(p, W+"t") for p in xml(archive, "word/document.xml").iter(W+"p"))
     else:
         lines = rows(archive)
+    offset = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    limit = int(sys.argv[4]) if len(sys.argv) > 4 else 30000
+    remaining_skip = offset
     result = ""
-    truncated = False
     for line in lines:
-        if len(result)+len(line)+1 > 30000:
-            result += line[:max(0,30000-len(result))]
-            truncated = True
+        part = line + "\n"
+        if remaining_skip >= len(part):
+            remaining_skip -= len(part)
+            continue
+        part = part[remaining_skip:]
+        remaining_skip = 0
+        result += part[:limit + 1 - len(result)]
+        if len(result) > limit:
             break
-        result += line+"\n"
-print(json.dumps({"text":result,"truncated":truncated},ensure_ascii=False))
+    truncated = len(result) > limit
+reply = {"text": result[:limit], "truncated": truncated}
+if truncated:
+    reply["next_offset"] = offset + limit
+print(json.dumps(reply, ensure_ascii=False))

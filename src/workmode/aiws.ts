@@ -224,7 +224,10 @@ export class StandardWorkspace {
     if (!/^(工作稿|过程材料)\//u.test(ref)) throw new Error('请选择当前项目资料或当前任务登记的工作稿、过程材料')
     return workPath(job.jobDir,ref)
   }
-  async readArtifact(jobDir:string, ref:string) {
+  async readArtifact(jobDir:string, ref:string, offset=0, limit=30_000) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 30_000) {
+      throw new Error('文件读取位置或页长无效')
+    }
     const path=await workPath(jobDir,ref)
     const file=await stat(path)
     if (!file.isFile() || file.size>32*1024*1024) throw new Error('只支持任务内 32 MB 以内的文件')
@@ -235,14 +238,22 @@ export class StandardWorkspace {
       const script=packagedScript()
       if(!script) throw new Error('缺少 Office 读回组件')
       // Use the same bytes for evidence and hash, even if a worker replaces its candidate meanwhile.
-      const child=exec('python3',['-I',script,'-',suffix],{timeout:15000,maxBuffer:512*1024})
+      const child=exec('python3',['-I',script,'-',suffix,String(offset),String(limit)],{timeout:15000,maxBuffer:512*1024})
       child.child.stdin?.on('error',()=>{})
       child.child.stdin?.end(data)
-      const {stdout}=await child
-      return {ref,sha256,...z.object({text:z.string(),truncated:z.boolean()}).parse(JSON.parse(stdout))}
+      let stdout: string
+      try { ({stdout} = await child) } catch {
+        throw new Error('无法读取该 Office 文件。请确认文件可以打开、未加密，并在内容过大时按工作表或章节拆分。')
+      }
+      return {ref,sha256,...z.object({text:z.string(),truncated:z.boolean(),next_offset:z.number().int().optional()}).parse(JSON.parse(stdout))}
     }
     if (!['.md','.txt','.json','.csv'].includes(suffix)) throw new Error('该格式不支持只读内容核验')
-    return {ref,sha256,text:data.toString('utf8',0,30000),truncated:data.length>30000}
+    const content = data.toString('utf8')
+    let end = Math.min(offset + limit,content.length)
+    // Keep a supplementary Unicode character together at a page boundary.
+    if (end < content.length && /[\uD800-\uDBFF]/u.test(content[end-1] ?? '')) end++
+    return {ref, sha256, text:content.slice(offset,end), truncated:end < content.length,
+      ...(end < content.length ? {next_offset:end} : {})}
   }
   /** Mark an actual start without changing a plan-only task or overriding a person's blocked/review decision. */
   async beginExecution(job: BoundWork): Promise<void> {
@@ -278,7 +289,7 @@ export class StandardWorkspace {
   }
   /** Host-only import of worker-produced bytes, with versioned names and standard AIWS revision checks. */
   async registerDraft(job:BoundWork,ref:string,version:string) {
-    if (!/^[\p{L}\p{N}_-]{1,64}$/u.test(version)) throw new Error('无效的产物版本')
+    if (!/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,79}$/u.test(version)) throw new Error('无效的产物版本')
     const file=await workPath(job.jobDir,ref)
     if (!(await stat(file)).isFile() || (await stat(file)).size>32*1024*1024) throw new Error('不支持的文件大小')
     const bytes=await readFile(file), sha256=createHash('sha256').update(bytes).digest('hex')

@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto'
 import { copyFile, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
 import { ensureJobDirectory, StandardWorkspace, workPath, type BoundWork } from './aiws.ts'
-import { LocalAgentBridge } from './bridge.ts'
+import { LaunchRejected, LocalAgentBridge } from './bridge.ts'
 import { WorkPanel, type PanelSnapshot } from './panel.ts'
 import { BRIDGE_PROTOCOL_PENDING, type ArtifactReference, type WorkGraph, type WorkNode, type WorkGraphs } from './service.ts'
+
+export { LaunchRejected } from './bridge.ts'
 
 export interface NativeAdapter {
   start(work:{jid:string;nodeId:string;cwd:string;prompt:string;dispatchKey:string}):Promise<{id:string;protocol:string}>
@@ -80,9 +82,15 @@ export class WorkCoordinator {
       throw error
     }
     const prompt='你在执行 AI Workspace 任务 '+job.jid+' 的节点「'+claim.node.title+'」。\n仅在本次目录处理材料。inputs/ 为授权输入，最终文件直接存入 outputs/，事实核对可提交 Markdown。保留引用与不确定项。不要联系他人或自行派工。\n'+instruction+'\n交付位置由工作区分配。请将最终产物直接写在当前目录的 outputs/ 下；步骤说明中出现其他交付路径时，只取文件名。'
-    // A lost launch acknowledgement may hide a live executor. Keep the claim for reconciliation.
-    const run = claim.node.source === 'bridge' ? await this.bridge.start(claim.node.plannedAgent,prompt,cwd,claim.node.title)
-      : await native.start({jid:job.jid,nodeId,cwd,prompt,dispatchKey:key})
+    let run: {id:string;protocol?:string}
+    try {
+      run = claim.node.source === 'bridge' ? await this.bridge.start(claim.node.plannedAgent,prompt,cwd,claim.node.title)
+        : await native.start({jid:job.jid,nodeId,cwd,prompt,dispatchKey:key})
+    } catch (error) {
+      // A lost acknowledgement may hide a live executor. Only verified rejections release the claim.
+      if (error instanceof LaunchRejected) await this.graph.failBeforeLaunch(job.jid,nodeId,key,error.message)
+      throw error
+    }
     const recorded=await this.graph.recordRun(job.jid,nodeId,key,{id:run.id,source:claim.node.source as 'bridge'|'dsh',agent:claim.node.source === 'dsh' ? 'DSH 子代理' : claim.node.plannedAgent,protocol:run.protocol??BRIDGE_PROTOCOL_PENDING})
     if (recorded.status === 'stopping' && recorded.run) await this.stopKnown(job,nodeId,recorded.run,native)
     return run
@@ -100,36 +108,51 @@ export class WorkCoordinator {
     try { cwd=await workPath(job.jobDir,attemptRef(node)) }
     catch (error) { if ((error as NodeJS.ErrnoException).code==='ENOENT') return node; throw error }
     const matches=(await recent()).filter(run=>run.mode==='run' && run.cwd===cwd && run.agent===node.plannedAgent &&
-      run.title===node.title && Date.parse(run.createdAt)>=Date.parse(node.updatedAt))
+      run.title===node.title.slice(0,200) && Date.parse(run.createdAt)>=Date.parse(node.updatedAt))
     if (matches.length!==1) return node
     return this.graph.recordRun(job.jid,node.id,key,{id:matches[0]!.id,source:'bridge',agent:node.plannedAgent,protocol:BRIDGE_PROTOCOL_PENDING})
   }
   private async collect(job:BoundWork,native:NativeAdapter) {
     let recent: Promise<RecentBridgeRuns> | undefined
-    for(let node of Object.values((await this.bound(job)).nodes)) {
-      if (node.status==='dispatching' && node.source==='bridge') {
-        node=await this.recoverBridgeRun(job,node,()=>recent??=this.bridge.recentRuns())
-        if (node.status==='stopping' && node.run) {
-          await this.stopKnown(job,node.id,node.run,native)
-          continue
-        }
+    const updates=await Promise.allSettled(Object.values((await this.bound(job)).nodes).map(node =>
+      this.collectNode(job,node,native,()=>recent??=this.bridge.recentRuns())))
+    const failures=updates.filter(update=>update.status==='rejected')
+    if (failures.length) throw failures[0]!.reason
+    return this.bound(job)
+  }
+  private async collectNode(job:BoundWork,node:WorkNode,native:NativeAdapter,recent:()=>Promise<RecentBridgeRuns>) {
+    if (node.status==='dispatching' && node.source==='bridge') {
+      node=await this.recoverBridgeRun(job,node,recent)
+      if (node.status==='stopping' && node.run) {
+        await this.stopKnown(job,node.id,node.run,native)
+        return
       }
-      const run=node.run
-      if(!run || !['running','stopping'].includes(node.status)) continue
-      const report=run.source==='bridge'?await this.bridge.inspect(run.id):await native.inspect(run.id,join(job.jobDir,attemptRef(node)))
-      if ('id' in report && (report.id !== run.id || !('agent' in report) || report.agent !== run.agent)) throw new Error('回执的运行编号或执行者与本步骤不匹配')
+    }
+    const run=node.run
+    if(!run || !['running','stopping'].includes(node.status)) return
+    let report: Awaited<ReturnType<NativeAdapter['inspect']>> | Awaited<ReturnType<LocalAgentBridge['inspect']>>
+    try {
+      report=run.source==='bridge'?await this.bridge.inspect(run.id):await native.inspect(run.id,join(job.jobDir,attemptRef(node)))
+      if ('id' in report && (report.id !== run.id || report.agent !== run.agent)) throw new Error('回执的运行编号或执行者与本步骤不匹配')
+    } catch (error) {
+      await this.graph.markRunAwaiting(job.jid,node.id,run.id,'执行器状态待核对：'+(error instanceof Error ? error.message : String(error)))
+      return
+    }
       const protocol='protocol' in report && typeof report.protocol==='string' && ['acp','exec'].includes(report.protocol.toLowerCase()) ? report.protocol : undefined
       if (protocol && [BRIDGE_PROTOCOL_PENDING,'unknown'].includes(run.protocol)) {
         await this.graph.observeRunProtocol(job.jid,node.id,run.id,protocol)
       }
-      if(report.status==='running') continue
+      if(report.status==='running') {
+        if (run.awaiting || node.reason) await this.graph.markRunObserved(job.jid,node.id,run.id)
+        return
+      }
       if (report.status === 'unknown') {
-        if (node.status === 'running') await this.graph.markRunAwaiting(job.jid,node.id,run.id,report.result || '执行器状态待核对')
-        continue
+        await this.graph.markRunAwaiting(job.jid,node.id,run.id,report.result || '执行器状态待核对')
+        return
       }
       if (node.status === 'stopping') {
         await this.graph.confirmStopped(job.jid,node.id,run.id)
-        continue
+        return
       }
       const artifacts:ArtifactReference[]=[]
       let error=report.error
@@ -150,8 +173,6 @@ export class WorkCoordinator {
       }
       const outcome={succeeded:report.status==='succeeded' && !!artifacts.length,artifacts,error,outcomeKey:run.source+':'+run.id+':end',actualProtocol:protocol}
       await this.graph.completeNode(job.jid,node.id,run.id,outcome)
-    }
-    return this.bound(job)
   }
   async inspect(job:BoundWork,nodeId:string) {
     const node=(await this.bound(job)).nodes[nodeId]
@@ -214,7 +235,8 @@ export class WorkCoordinator {
         running: ['running','执行中'], stopping: ['blocked','停止待确认'], stopped: ['blocked','已停止'],
         succeeded: ['done','执行完成'], failed: ['blocked','执行失败'], superseded: ['returned','已替代'],
       }[n.status]
-      if (n.status === 'running' && n.reason?.includes('待核对')) state.splice(0,2,'running','待核对')
+      const awaiting = n.run?.awaiting ?? (n.reason && graph.events.some(event => event.nodeId === n.id && event.dedupeKey === `awaiting:${n.run?.id}` && event.summary === n.reason) ? n.reason : undefined)
+      if (n.status === 'running' && awaiting) state.splice(0,2,'running','待核对')
       if (n.source === 'bridge' && n.status === 'ready' && !pool.some(a=>a.id === n.plannedAgent && a.enabled && a.available)) {
         state.splice(0,2,'blocked','等待可用代理')
       }
@@ -222,7 +244,7 @@ export class WorkCoordinator {
       if (n.acceptance?.status === 'accepted') state.splice(0,2,'done','已验收')
       return {id:n.id,title:n.title,description:n.description,source:sourceName[n.source],agent:n.actualAgent||n.plannedAgent,status:state[0]!,
         plannedAgent:n.plannedAgent,actualAgent:n.actualAgent,updatedAt:n.updatedAt,label:state[1]!,
-        runId:n.run?.id,protocol:n.actualProtocol,evidence:n.reason||n.run?.error||n.acceptance?.evidence,
+        runId:n.run?.id,protocol:n.actualProtocol,evidence:awaiting||n.reason||n.run?.error||n.acceptance?.evidence,
         history:graph.events.filter(event => event.nodeId === n.id).map(event => event.at+'　'+event.summary),
         artifacts:n.artifacts.map(file => ({ref:file.ref, name:file.name, sha256:file.sha256})),
         output:[...n.artifacts.map(a=>a.name),...(n.previousAttempts ?? []).flatMap(attempt=>attempt.artifacts.map(file=>`第${attempt.attempt}次候选/${file.name}`))].join('、')}
