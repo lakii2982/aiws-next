@@ -1,9 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FlowTask, FlowWorkResult, TaskSnapshot } from './contract.ts'
-import { hasConfirmedRun, isArchived, TaskGraph } from './graph.tsx'
-import { CoverageDetails, Details, FileList, formatTime, MaterialList, Records, statusLabel, Timestamp, type OpenFile } from './presentation.tsx'
-import { officeRpc, OfficeRpcError, type OfficeConnection } from './rpc.ts'
-import { Button, Muted, Notice, OfficeSurface, Toolbar, useOfficeConnection } from './surface.tsx'
+import { hasConfirmedRun, indexSteps, TaskGraph } from './graph.tsx'
+import { Button, CoverageDetails, Details, FileList, formatTime, MaterialList, Muted, Notice, Records, statusLabel, Timestamp, type OpenFile } from './presentation.tsx'
+import { officeRpc, OfficeRpcError, useOfficeConnection, type OfficeConnection } from './rpc.ts'
 
 const POLL_MS = 3_000
 const TIMEOUT_MS = 12_000
@@ -119,16 +118,15 @@ function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile })
   const graphButton = useRef<HTMLButtonElement>(null)
   const viewId = useId()
   const { steps, materials, deliveries, workResults, planHistory, planRevision, planReason } = task
+  const indexed = useMemo(() => indexSteps(steps), [steps])
   const resultsVisible = workResults !== undefined && chosen?.kind !== 'graph'
   function inspectStep(stepId: string) {
     choose({ kind: 'graph', stepId })
     graphButton.current?.focus()
   }
-  const names = new Map(steps.map(step => [step.id, step.title]))
   const planVersions = planHistory.filter(plan => plan.revision !== planRevision).sort((left, right) => right.revision - left.revision)
   if (planRevision !== undefined) {
-    const stepIds = steps.filter(step => !isArchived(step)).map(step => step.id)
-    planVersions.unshift({ revision: planRevision, reason: planReason, stepIds })
+    planVersions.unshift({ revision: planRevision, reason: planReason, stepIds: indexed.current.map(step => step.id) })
   }
   const attempts = steps.flatMap(step => step.attempts)
   const accepted = attempts.filter(attempt => attempt.runId && !attempt.startedAt && attempt.state === 'accepted').length
@@ -159,17 +157,16 @@ function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile })
       {resultsVisible ? (workResults.length ? <div className="aiws-office-work-results">
         {workResults.map(result => <WorkResult key={result.key} result={result} openFile={openFile} inspectStep={inspectStep} />)}
       </div> : <Muted>尚无可打开的工作版本。</Muted>) : (
-        steps.length ? <TaskGraph task={task} openFile={openFile} initialStep={chosen?.kind === 'graph' ? chosen.stepId : undefined} />
+        steps.length ? <TaskGraph task={task} steps={indexed} openFile={openFile} initialStep={chosen?.kind === 'graph' ? chosen.stepId : undefined} />
           : <Muted>等待制定计划。</Muted>
       )}
     </div>
     {materials.length > 0 && <Details summary={`材料与版本 · ${materials.length}`}><MaterialList materials={materials} /></Details>}
     {(planHistory.length > 0 || planReason) && <Details summary={`计划调整 · ${planVersions.length}`}><ol className="aiws-office-plan-timeline">
       {planVersions.map(plan => <li key={plan.revision} className="aiws-office-plan-event">
-        <div className="aiws-office-plan-marker" aria-hidden="true" />
         <div className="aiws-office-plan-content"><strong>{plan.revision === planRevision ? '当前计划' : '计划'} v{plan.revision}</strong>
           {plan.reason && <span>{plan.reason}</span>}
-          <span>{plan.stepIds.map(id => names.get(id) ?? id).join('、') || '暂无步骤'}</span>
+          <span>{plan.stepIds.map(id => indexed.byId.get(id)?.title ?? id).join('、') || '暂无步骤'}</span>
         </div>
       </li>)}
     </ol></Details>}
@@ -189,13 +186,13 @@ function TaskDetails({ task, openFile }: { task: FlowTask; openFile: OpenFile })
 
 function SessionFlow({ connection, sessionId }: { connection: OfficeConnection; sessionId: string }) {
   const { snapshot, problem, at, refresh, offline } = useSnapshot(connection, sessionId)
-  return <OfficeSurface kind="flow" aria-label="任务进度">
-    <Toolbar>
+  return <section className="aiws-office aiws-office-flow" aria-label="任务进度">
+    <header className="aiws-office-toolbar">
       <div><h2>{snapshot?.state === 'bound' ? snapshot.task.title : '任务进度'}</h2>
         {at && <Muted>最近同步 <Timestamp at={at} /></Muted>}
       </div>
       <Button onClick={refresh} disabled={offline}>刷新</Button>
-    </Toolbar>
+    </header>
     {problem && <Notice role="status">{problem}{snapshot && ' 正在显示上次同步的记录。'}</Notice>}
     {!snapshot && !problem && <Muted role="status">正在读取当前会话的任务…</Muted>}
     {snapshot?.state === 'unbound' && <Muted>当前会话尚未接单。请在对话中交办，或提供已有任务号继续。</Muted>}
@@ -207,7 +204,7 @@ function SessionFlow({ connection, sessionId }: { connection: OfficeConnection; 
     </div>}
     {snapshot?.state === 'bound' && <TaskDetails key={snapshot.task.id} task={snapshot.task}
       openFile={(id, signal) => officeRpc.openFile(connection.rpc, sessionId, id, signal)} />}
-  </OfficeSurface>
+  </section>
 }
 
 export function TaskFlow({ connection, sessionId }: { connection: OfficeConnection; sessionId: string }) {

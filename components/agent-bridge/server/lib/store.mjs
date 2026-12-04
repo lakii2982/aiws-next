@@ -61,10 +61,6 @@ export function writeJsonAtomic(file, value, durable = false) {
   }
 }
 
-export function writeJsonAtomicSync(file, value) {
-  writeJsonAtomic(file, value);
-}
-
 export function readTask(id) {
   const paths = taskPaths(id);
   if (!fs.existsSync(paths.task)) return null;
@@ -143,8 +139,4 @@ export function readTextFile(file, { maxBytes = 200000 } = {}) {
   } catch {
     return '';
   }
-}
-
-export function isRunning(task) {
-  return task?.status === 'running';
 }

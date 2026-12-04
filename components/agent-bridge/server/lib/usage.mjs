@@ -228,7 +228,7 @@ function fmtTokens(n) {
 }
 
 /** One short human-readable line per agent; always present when it has tasks. */
-function hintLine({ tasks, terminal, failed, failure_rate, usage }) {
+function hintLine({ tasks, terminal, failure_rate, usage }) {
   if (!tasks) return 'no tasks in the last 7 days';
   const parts = [`${tasks} task${tasks === 1 ? '' : 's'} in 7d`];
   if (terminal > 0) parts.push(`${Math.round((failure_rate ?? 0) * 100)}% failed`);

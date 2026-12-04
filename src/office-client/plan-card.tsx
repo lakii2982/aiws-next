@@ -1,7 +1,6 @@
 import type { ToolChatData } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { OfficeSurface } from './surface.tsx'
 
 export interface PlanCardInjected {
   keyedHooks: {
@@ -11,7 +10,7 @@ export interface PlanCardInjected {
 }
 
 /** The exact rendered work_plan output, never a later task snapshot. */
-export function planSummaryForTurn(calls: readonly ToolChatData[]): string | undefined {
+function planSummaryForTurn(calls: readonly ToolChatData[]): string | undefined {
   for (let index = calls.length - 1; index >= 0; index--) {
     const result = calls[index]!.root
     if (!('kind' in result) || result.name !== 'work_plan' || result.isError) continue
@@ -31,8 +30,8 @@ export function OfficePlanCard({ turn, useWorkPlans }: PropsRuntime<'conversatio
   const calls = useWorkPlans(String(turn.turn))
   const summary = planSummaryForTurn(calls ?? [])
   if (summary === undefined) return null
-  return <OfficeSurface kind="plan-card" aria-label="已保存计划" data-aiws-work-plan>
+  return <section className="aiws-office aiws-office-plan-card" aria-label="已保存计划" data-aiws-work-plan>
     <header><strong>已保存计划</strong><span>等待授权后执行</span></header>
     <pre>{summary}</pre>
-  </OfficeSurface>
+  </section>
 }

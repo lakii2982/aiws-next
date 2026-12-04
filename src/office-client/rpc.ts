@@ -1,7 +1,14 @@
 import type { ClientConnectionRpc, ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
+import { useSyncExternalStore } from 'react'
 import type { OfficeAgent, TaskSnapshot } from './contract.ts'
 
 export type OfficeConnection = Pick<ConnectionHandle, 'rpc' | 'state' | 'generation' | 'isLoopback'>
+
+export function useOfficeConnection(connection: OfficeConnection) {
+  const state = useSyncExternalStore(connection.state.subscribe, connection.state.getSnapshot)
+  const generation = useSyncExternalStore(connection.generation.subscribe, connection.generation.getSnapshot)
+  return { generation, offline: state === 'disconnected' || state === 'connecting' }
+}
 
 export class OfficeRpcError extends Error {
   constructor(readonly code: string, message: string) { super(message) }
@@ -23,7 +30,7 @@ export const officeRpc = {
   setAgentTags: (rpc: ClientConnectionRpc, id: string, tags: string[], signal: AbortSignal) =>
     call<boolean>(rpc, 'setAgentTags', { id, tags }, signal),
   probeAgent: (rpc: ClientConnectionRpc, id: string, signal: AbortSignal) =>
-    call<boolean | OfficeAgent>(rpc, 'probeAgent', { id }, signal),
+    call<boolean>(rpc, 'probeAgent', { id }, signal),
   openFile: (rpc: ClientConnectionRpc, sessionId: string, id: string, signal: AbortSignal) =>
     call<boolean>(rpc, 'openFile', { sessionId, id }, signal),
 }

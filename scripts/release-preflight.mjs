@@ -2,22 +2,12 @@ import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 
-import { compareVersions, parseVersion } from './release-index.mjs'
+import { compareVersions, parseVersion, readOptions } from './release-index.mjs'
 
 const usage = 'usage: release-preflight.mjs --tag vX.Y.Z --releases releases.json --market market.json'
 
 function invariant(condition, message) {
   if (!condition) throw new Error(message)
-}
-
-function optionsOf(args) {
-  const options = {}
-  for (let index = 0; index < args.length; index += 2) {
-    const key = args[index]
-    invariant(key?.startsWith('--') && args[index + 1], usage)
-    options[key.slice(2)] = args[index + 1]
-  }
-  return options
 }
 
 function releaseHasInstallAssets(release) {
@@ -51,7 +41,7 @@ export function baselineOf(tag, releases, market) {
 }
 
 async function main() {
-  const options = optionsOf(process.argv.slice(2))
+  const options = readOptions(process.argv.slice(2), usage)
   const tag = options.tag
   invariant(typeof tag === 'string', usage)
   const releases = JSON.parse(await readFile(options.releases ?? '', 'utf8'))

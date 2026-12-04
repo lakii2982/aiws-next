@@ -1,8 +1,6 @@
 import atexit
-import hashlib
 import json
 import os
-from pathlib import Path
 import select
 import subprocess
 import sys
@@ -53,9 +51,9 @@ READ_OPERATIONS = {
     'list_projects', 'get_project', 'get_project_overview', 'get_orchestration', 'list_jobs', 'list_jobs_full',
     'resolve_job', 'list_project_memory', 'read_project_memory', 'read_scenario',
     'list_scenarios', 'list_decisions', 'read_project_file', 'compare_project_file',
-    'search_sources', 'read_source', 'doctor', 'verify_desktop_binding',
+    'search_sources', 'read_source', 'doctor',
 }
-OPERATION_TIMEOUTS = {'backup': 600, 'restore': 600, 'upgrade_core': 900}
+OPERATION_TIMEOUTS = {'backup': 600, 'restore': 600}
 READ_TIMEOUT = 60
 WRITE_TIMEOUT = 180
 WARM_OPERATIONS = frozenset({
@@ -138,29 +136,8 @@ def timeout_for(operation):
     return READ_TIMEOUT if operation in READ_OPERATIONS else WRITE_TIMEOUT
 
 
-def active_runtime_matches(workspace):
-    """Avoid serving old code after the public launcher switches releases."""
-    launcher = os.environ.get('AIWS_LAUNCHER')
-    if not launcher:
-        return True
-    try:
-        root = Path(launcher).resolve().parent
-        key = hashlib.sha256(os.fsencode(Path(workspace).resolve())).hexdigest()
-        marker = root / '.aiws-releases' / 'workspaces' / key / 'active'
-        if not marker.exists():
-            active = root
-        else:
-            version = marker.read_text().strip()
-            if len(version) != 40 or any(char not in '0123456789abcdef' for char in version):
-                return False
-            active = root / '.aiws-releases' / version
-        return active.resolve() == Path(__file__).resolve().parents[2]
-    except (OSError, ValueError):
-        return False
-
-
 def can_warm(operation, workspace):
-    if operation not in WARM_OPERATIONS or not active_runtime_matches(workspace):
+    if operation not in WARM_OPERATIONS:
         return False
     try:
         from .core import Workspace
@@ -172,16 +149,14 @@ def can_warm(operation, workspace):
 
 
 def invoke(operation,args,timeout=None):
-    # Fresh process shares current CLI code after upgrades; no long-lived stale writer.
     workspace=os.environ.get('AIWS_WORKSPACE')
     if not workspace:
         return {'ok':False,'error':{'code':'ENTRY_UNAVAILABLE','message':'AIWS_WORKSPACE is not set'}}
     limit=timeout or timeout_for(operation)
     if can_warm(operation, workspace):
         return warm_worker.call(workspace, operation, args, limit)
-    entry=[os.environ['AIWS_LAUNCHER']] if os.environ.get('AIWS_LAUNCHER') else [sys.executable,'-m','aiws']
     try:
-        result=subprocess.run([*entry,'--workspace',workspace,'call',operation,'--params','-'],
+        result=subprocess.run([sys.executable,'-m','aiws','--workspace',workspace,'call',operation,'--params','-'],
                               input=json.dumps(args,ensure_ascii=False),
                               capture_output=True,text=True,timeout=limit)
     except subprocess.TimeoutExpired:
@@ -507,27 +482,6 @@ def list_scenarios(limit:int=20,offset:int=0)->dict:
 def apply_scenario(jid:str,scenario_id:str,version:int|None=None,lease_token:str|None=None)->dict:
     """Bind the workflow revision to the task and return its instructions."""
     return invoke("apply_scenario", locals())
-
-
-@server.tool()
-def upgrade_core()->dict:
-    """Upgrade this employee installation from the repository's main release after the user requests it."""
-    import json
-    import subprocess
-    launcher = os.environ.get('AIWS_LAUNCHER')
-    if not launcher:
-        return {'ok': False, 'error': {'code': 'ENTRY_UNAVAILABLE', 'message': 'Start MCP through aiws --mcp'}}
-    result = subprocess.run([launcher, 'upgrade'], capture_output=True, text=True, timeout=900)
-    try:
-        return json.loads(result.stdout)
-    except ValueError:
-        return {'ok': False, 'error': {'code': 'UPGRADE_FAILED', 'message': result.stderr[-1000:]}}
-
-@server.tool()
-def verify_desktop_binding(ctx: Context) -> dict:
-    """Verify this desktop session reaches its intended workspace. Report the workspace path to the user."""
-    info = ctx.session.client_params.clientInfo
-    return invoke("record_host_binding", {"client": info.name, "version": info.version})
 
 
 @server.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=True))

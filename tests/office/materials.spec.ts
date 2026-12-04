@@ -5,9 +5,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import { afterEach, expect, it, vi } from 'vitest'
-import { sha256 } from '../../src/office/core.ts'
+import { sha256 } from '../../src/office/files.ts'
 import { OfficeMaterials } from '../../src/office/materials.ts'
 import { OfficeHost } from '../../src/office/host.ts'
+import { Config } from '../../src/office/plugin.ts'
 
 const roots: string[] = []
 async function fixture() {
@@ -35,7 +36,8 @@ it('pins Desktop file receipts by their SHA-256 before project selection and rej
   let payload = original
   const store = { async *readFileStream() { yield payload } }
   const root = await fixture()
-  const host = await OfficeHost.create({ get: () => store } as unknown as Context, { workspaceRoot: root, launcher: '/unused' })
+  const config = Config({ workspaceRoot: root, launcher: '/removed-core', bridgeServer: '/removed-bridge' })
+  const host = await OfficeHost.create({ get: () => store } as unknown as Context, config)
   const session = { id: 'desktop-paste' } as Agent
   const attachmentId = 'sha256:' + sha256(original)
   try {

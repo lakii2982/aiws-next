@@ -36,14 +36,6 @@ class Desktop:
         self.jobs = Jobs(workspace)
         self.files = Files(workspace)
 
-    def record_host_binding(self, client, version):
-        if not isinstance(client, str) or not client or not isinstance(version, str):
-            raise Error('INVALID_ARGUMENT', 'Missing MCP client identity')
-        record = dict(schema_version=1, client=client[:160], version=version[:100], seen_at=now())
-        path = self.w.path(Path('.workspace/host-bindings', fingerprint(client) + '.json'))
-        put_json(path, record)
-        return {**record, 'workspace': str(self.w.root)}
-
     def list_host_bindings(self):
         folder = self.w.path('.workspace/host-bindings')
         return {'workspace': str(self.w.root), 'items': [

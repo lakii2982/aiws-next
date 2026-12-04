@@ -12,35 +12,32 @@ from aiws.jobs import Jobs
 from aiws.service import Service
 
 
-def test_timeout_is_reported_as_timeout(monkeypatch):
-    monkeypatch.setenv('AIWS_WORKSPACE', '/tmp/aiws-timeout-probe')
-    # A stale public launcher must remain on the original, killable subprocess
-    # path rather than constructing a worker for a workspace it cannot own.
-    monkeypatch.setenv('AIWS_LAUNCHER', '/missing/aiws')
+def test_timeout_is_reported_as_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
 
-    def expired(*args, **kwargs):
+    def expired(argv, **kwargs):
+        assert argv[:3] == [sys.executable, '-m', 'aiws']
         raise subprocess.TimeoutExpired(cmd='aiws', timeout=1)
 
     monkeypatch.setattr(subprocess, 'run', expired)
-    result = mcp_server.invoke('list_projects', {})
+    result = mcp_server.invoke('get_project', {'project_id': 'PRJ-0001'})
     assert result['ok'] is False
     assert result['error']['code'] == 'TIMEOUT'
     assert 'exceeded' in result['error']['message']
 
 
-def test_local_hot_paths_do_not_invoke_the_launcher(tmp_path, monkeypatch):
+def test_local_hot_paths_reuse_the_worker(tmp_path, monkeypatch):
     w = Workspace(tmp_path); w.init()
     project = w.project_create('热路径')
     scope = dict(project_ids=[project['project_id']], include_company=False,
                  include_professional=False, topic_ids=[])
     job = Jobs(w).create('编排', '验证热路径', scope, ['验收'])
     monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
-    monkeypatch.delenv('AIWS_LAUNCHER', raising=False)
 
-    def launcher_must_not_run(*args, **kwargs):
-        raise AssertionError('hot local call unexpectedly invoked the launcher')
+    def cli_must_not_run(*args, **kwargs):
+        raise AssertionError('hot local call unexpectedly started a fresh CLI process')
 
-    monkeypatch.setattr(subprocess, 'run', launcher_must_not_run)
+    monkeypatch.setattr(subprocess, 'run', cli_must_not_run)
     assert mcp_server.invoke('list_projects', {})['ok']
     before = mcp_server.invoke('get_orchestration', {'jid': job['job_id']})
     assert before == {'ok': True, 'result': {
@@ -62,7 +59,6 @@ def test_local_hot_paths_do_not_invoke_the_launcher(tmp_path, monkeypatch):
 def test_warm_worker_restarts_after_a_crash(tmp_path, monkeypatch):
     w = Workspace(tmp_path); w.init(); w.project_create('重启')
     monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
-    monkeypatch.delenv('AIWS_LAUNCHER', raising=False)
     first = mcp_server.invoke('list_projects', {})
     assert first['ok']
     old = mcp_server.warm_worker.process
@@ -71,29 +67,6 @@ def test_warm_worker_restarts_after_a_crash(tmp_path, monkeypatch):
     assert second['ok']
     assert mcp_server.warm_worker.process.pid != old.pid
     mcp_server.warm_worker.close()
-
-
-def test_release_mismatch_uses_the_existing_launcher(tmp_path, monkeypatch):
-    w = Workspace(tmp_path); w.init()
-    launcher = tmp_path / 'other-core' / 'aiws'
-    launcher.parent.mkdir()
-    launcher.write_text('#!/bin/sh\n')
-    monkeypatch.setenv('AIWS_WORKSPACE', str(tmp_path))
-    monkeypatch.setenv('AIWS_LAUNCHER', str(launcher))
-
-    class Completed:
-        stdout = json.dumps({'ok': True, 'result': {'via': 'launcher'}})
-
-    calls = []
-    def launched(argv, **kwargs):
-        calls.append(argv)
-        return Completed()
-
-    monkeypatch.setattr(subprocess, 'run', launched)
-    assert mcp_server.invoke('list_projects', {}) == {
-        'ok': True, 'result': {'via': 'launcher'},
-    }
-    assert calls and calls[0][0] == str(launcher)
 
 
 def test_warm_worker_timeout_stops_the_process(tmp_path):
@@ -146,8 +119,7 @@ def test_two_warm_processes_preserve_orchestration_cas(tmp_path):
                     createdAt='2026-12-01T00:00:00Z', updatedAt='2026-12-01T00:00:00Z',
                     nodes={}, events=[])
         environment = {**os.environ, 'AIWS_WORKSPACE': str(tmp_path),
-                       'REQUEST': json.dumps({'jid': job['job_id'], 'revision': 1, 'plan': plan}),
-                       'AIWS_LAUNCHER': ''}
+                       'REQUEST': json.dumps({'jid': job['job_id'], 'revision': 1, 'plan': plan})}
         processes.append(subprocess.Popen([sys.executable, '-c', script], env=environment,
                                           stdout=subprocess.PIPE, text=True))
     replies = [json.loads(process.communicate(timeout=20)[0]) for process in processes]
@@ -165,7 +137,7 @@ def test_operation_timeouts_differ_by_cost():
     assert mcp_server.timeout_for('list_projects') == mcp_server.READ_TIMEOUT
     assert mcp_server.timeout_for('write_work_file') == mcp_server.WRITE_TIMEOUT
     assert mcp_server.timeout_for('backup') == 600
-    assert mcp_server.timeout_for('upgrade_core') == 900
+    assert mcp_server.timeout_for('restore') == 600
 
 
 def test_mark_read_lists_the_tree_once(tmp_path, monkeypatch):

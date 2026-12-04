@@ -61,8 +61,7 @@
 .aiws-office-version-choice select.aiws-office-button { flex-shrink: 1; max-width: 100%; min-width: 0; }
 .aiws-office-work-result > :not(header), .aiws-office-work-version > :not(:first-child) { margin-block-start: 8px; }
 .aiws-office-work-label { font-weight: 600; }
-.aiws-office .aiws-office-coverage { display: grid; gap: 4px; }
-.aiws-office-coverage > div { display: grid; gap: 0 12px; grid-template-columns: 6em minmax(0, 1fr); }
+.aiws-office-coverage { display: grid; gap: 4px 12px; grid-template-columns: 6em minmax(0, 1fr); }
 .aiws-office-coverage ul, .aiws-office-work-pending ul { padding-inline-start: 16px; }
 
 .aiws-office-zoom {
@@ -148,11 +147,11 @@
 .aiws-office .aiws-office-plan-timeline { list-style: none; margin-block-start: 14px; padding: 0; }
 .aiws-office-plan-event {
   position: relative; padding-inline-start: 24px;
+  &::before { content: ''; position: absolute; inset: 5px auto auto 2px; width: 9px; height: 9px; border: 2px solid var(--office-muted); border-radius: 50%; }
   &:not(:last-child) { padding-block-end: 16px; }
   &:not(:last-child)::after { content: ''; position: absolute; inset: 15px auto -5px 6px; width: 1px; background: var(--office-line); }
   &:first-child strong { color: var(--office-accent); }
-  &:first-child .aiws-office-plan-marker { border-color: var(--office-accent); background: var(--office-accent); }
+  &:first-child::before { border-color: var(--office-accent); background: var(--office-accent); }
 }
-.aiws-office-plan-marker { position: absolute; inset: 5px auto auto 2px; width: 9px; height: 9px; border: 2px solid var(--office-muted); border-radius: 50%; }
 .aiws-office-plan-content { display: grid; gap: 3px; }
 .aiws-office-plan-content > span:last-child { color: var(--office-muted); }

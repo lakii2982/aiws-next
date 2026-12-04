@@ -144,8 +144,6 @@ function resolvePlanInputs(proposed: z.infer<typeof step>[], current: StepSpec[]
 
 export interface OfficeConfig {
   workspaceRoot?: string
-  launcher?: string
-  bridgeServer?: string
   materialRoots?: string[]
 }
 
@@ -890,7 +888,7 @@ export class OfficeHost {
       const owner = this.current.get(jid)
       const mayLaunch = owner !== undefined && !this.controlling.has(owner.id)
       const recheckBlocked = mayLaunch && this.blockedRescans.delete(jid)
-      this.engine.advance(task, mayLaunch, () => this.schedule(jid, 0), error => {
+      void this.engine.advance(task, mayLaunch, () => this.schedule(jid, 0), error => {
         this.ctx.logger.warn('办公任务同步 %s：%s', jid, String(error))
         this.schedule(jid, 2_200)
       }, recheckBlocked)

@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, forwardRef, useEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 import type { FlowEvidence, FlowFile, FlowMaterial } from './contract.ts'
-import { Button } from './surface.tsx'
 
 export type OpenFile = (id: string, signal: AbortSignal) => Promise<boolean>
 
@@ -47,6 +46,26 @@ export function Timestamp({ at }: { at: string }) {
   return <time dateTime={at}>{formatTime(at)}</time>
 }
 
+export const Button = forwardRef<HTMLButtonElement, ComponentPropsWithoutRef<'button'>>(function Button({ type = 'button', ...props }, ref) {
+  return <button className="aiws-office-button" type={type} ref={ref} {...props} />
+})
+
+export function Muted(props: ComponentPropsWithoutRef<'p'>) {
+  return <p className="aiws-office-muted" {...props} />
+}
+
+export function Notice(props: ComponentPropsWithoutRef<'p'>) {
+  return <p className="aiws-office-notice" {...props} />
+}
+
+export function Facts({ entries, coverage }: { entries: readonly (readonly [string, ReactNode])[]; coverage?: boolean }) {
+  const facts = entries.filter(([, value]) => value !== undefined)
+  if (!facts.length) return null
+  return <dl className={coverage ? 'aiws-office-facts aiws-office-coverage' : 'aiws-office-facts'}>
+    {facts.map(([label, value]) => <Fragment key={label}><dt>{label}</dt><dd>{value}</dd></Fragment>)}
+  </dl>
+}
+
 const OPEN_FAILED = '无法在本机打开此文件。'
 
 function OpenFileButton({ file, openFile }: { file: FlowFile; openFile: OpenFile }) {
@@ -85,16 +104,9 @@ export function FileList({ files, openFile }: { files: FlowFile[]; openFile: Ope
 }
 
 export function CoverageDetails({ covered, evidence, pending }: FlowEvidence) {
-  const groups = [
-    ['覆盖范围', covered], ['来源证据', evidence], ['待核', pending],
-  ] as const
-  const facts = groups.filter(([, values]) => values.length > 0)
-  if (!facts.length) return null
-  return <dl className="aiws-office-facts aiws-office-coverage">
-    {facts.map(([label, values]) => <div key={label}>
-      <dt>{label}</dt><dd><ul>{values.map((value, index) => <li key={index}>{value}</li>)}</ul></dd>
-    </div>)}
-  </dl>
+  const entries = [['覆盖范围', covered], ['来源证据', evidence], ['待核', pending]] as const
+  return <Facts coverage entries={entries.map(([label, values]) => [label, values.length
+    ? <ul>{values.map((value, index) => <li key={index}>{value}</li>)}</ul> : undefined])} />
 }
 
 export function MaterialList({ materials }: { materials: FlowMaterial[] }) {

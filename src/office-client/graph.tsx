@@ -1,7 +1,6 @@
-import { Fragment, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { FlowAttempt, FlowRunConfiguration, FlowStep, FlowTask } from './contract.ts'
-import { CoverageDetails, Details, FileList, Records, Timestamp, formatTime, protocolLabel, roleLabel, statusLabel, type OpenFile } from './presentation.tsx'
-import { Button, Muted, Toolbar } from './surface.tsx'
+import { Button, CoverageDetails, Details, Facts, FileList, Muted, Records, Timestamp, formatTime, protocolLabel, roleLabel, statusLabel, type OpenFile } from './presentation.tsx'
 
 const CARD_WIDTH = 210
 const CARD_HEIGHT = 134
@@ -13,23 +12,22 @@ type Edge = { from: string; to: string; kind: 'dependency' | 'checkpoint' | 'rev
 
 function layout(steps: FlowStep[]) {
   const ids = new Set(steps.map(step => step.id))
-  const edges = steps.flatMap(({ id: to, dependencies, checkpointDependencies, retryOf }) => {
+  const parents = new Map(steps.map(({ id: to, dependencies, checkpointDependencies, retryOf }) => {
     const predecessors = new Set(dependencies)
     const sources = new Set([...predecessors, ...(checkpointDependencies ?? [])])
     const incoming = [...sources].filter(from => from !== retryOf && ids.has(from))
       .map<Edge>(from => ({ from, to, kind: predecessors.has(from) ? 'dependency' : 'checkpoint' }))
     if (retryOf && ids.has(retryOf)) incoming.push({ from: retryOf, to, kind: 'revision' })
-    return incoming
-  })
-  const parents = new Map<string, string[]>()
-  for (const edge of edges) parents.set(edge.to, [...(parents.get(edge.to) ?? []), edge.from])
+    return [to, incoming]
+  }))
+  const edges = [...parents.values()].flat()
   const depths = new Map<string, number>()
   function depth(id: string, visiting: Set<string>): number {
     const existing = depths.get(id)
     if (existing !== undefined) return existing
     if (visiting.has(id)) return 0
     visiting.add(id)
-    const rank = Math.max(0, ...(parents.get(id) ?? []).map(parent => depth(parent, visiting) + 1))
+    const rank = Math.max(0, ...(parents.get(id) ?? []).map(edge => depth(edge.from, visiting) + 1))
     visiting.delete(id)
     depths.set(id, rank)
     return rank
@@ -165,10 +163,10 @@ function Attempt({ attempt, openFile }: { attempt: FlowAttempt; openFile: OpenFi
   </li>
 }
 
-function StepDetail({ step, task, priority, openFile, onClose }: {
-  step: FlowStep; task: FlowTask; priority: boolean; openFile: OpenFile; onClose: () => void
+function StepDetail({ step, phase, byId, priority, openFile, onClose }: {
+  step: FlowStep; phase: string; byId: ReadonlyMap<string, FlowStep>; priority: boolean; openFile: OpenFile; onClose: () => void
 }) {
-  const name = (id: string) => task.steps.find(candidate => candidate.id === id)?.title ?? id
+  const name = (id: string) => byId.get(id)?.title ?? id
   const facts = [
     ['本次点名', step.requestedAgentId === 'native' ? 'DSH 子代理' : step.requestedAgentId || undefined],
     ['计划代理', step.plannedAgent ?? ''],
@@ -180,12 +178,10 @@ function StepDetail({ step, task, priority, openFile, onClose }: {
     ['等待或调整原因', step.reason || undefined], ['工作说明', step.instruction || undefined],
   ] as const
   return <aside className="aiws-office-detail" aria-label={`${step.title}详情`}>
-    <Toolbar><div><h3>{step.title}</h3>
-      <p>{roleLabel(step.role)} · {statusLabel(displayedState(step, task.phase))}{priority && ' · 当前优先'}</p></div>
-      <Button onClick={onClose}>关闭详情</Button></Toolbar>
-    <dl className="aiws-office-facts">
-      {facts.map(([label, value]) => value !== undefined && <Fragment key={label}><dt>{label}</dt><dd>{value}</dd></Fragment>)}
-    </dl>
+    <header className="aiws-office-toolbar"><div><h3>{step.title}</h3>
+      <p>{roleLabel(step.role)} · {statusLabel(displayedState(step, phase))}{priority && ' · 当前优先'}</p></div>
+      <Button onClick={onClose}>关闭详情</Button></header>
+    <Facts entries={facts} />
     {step.inputs.length > 0 && <Details open summary="输入与版本"><Records>
       {step.inputs.map((input, index) => <li key={index}><strong>{input.name}</strong>
         {input.version && <span>版本 <code>{input.version}</code></span>}
@@ -200,9 +196,20 @@ function StepDetail({ step, task, priority, openFile, onClose }: {
   </aside>
 }
 
-export function isArchived(step: FlowStep) {
+function isArchived(step: FlowStep) {
   return step.historical || Boolean(step.supersededBy) ||
     ['withdrawn', 'removed', 'historical', 'superseded'].includes(step.state)
+}
+
+export function indexSteps(steps: FlowStep[]) {
+  const current: FlowStep[] = [], archived: FlowStep[] = []
+  const byId = new Map<string, FlowStep>()
+  for (const step of steps) {
+    const group = isArchived(step) ? archived : current
+    group.push(step)
+    byId.set(step.id, step)
+  }
+  return { current, archived, byId }
 }
 
 const MIN_HEIGHT = 140
@@ -269,15 +276,15 @@ function GraphViewport({ width, height, children }: { width: number; height: num
   </div>
 }
 
-export function TaskGraph({ task, openFile, initialStep }: { task: FlowTask; openFile: OpenFile; initialStep?: string }) {
+export function TaskGraph({ task, steps, openFile, initialStep }: {
+  task: FlowTask; steps: ReturnType<typeof indexSteps>; openFile: OpenFile; initialStep?: string
+}) {
+  const { current, archived, byId } = steps
   const marker = useId()
   const [selection, select] = useState(initialStep)
-  const [expanded, setExpanded] = useState(() => task.steps.some(step => step.id === initialStep && isArchived(step)))
-  const { current, archived, paths, points, width, height } = useMemo(() => {
-    const current = task.steps.filter(step => !isArchived(step))
-    return { current, archived: task.steps.filter(isArchived), ...layout(current) }
-  }, [task.steps])
-  const selected = task.steps.find(step => step.id === selection)
+  const [expanded, setExpanded] = useState(() => archived.some(step => step.id === initialStep))
+  const { paths, points, width, height } = useMemo(() => layout(current), [current])
+  const selected = selection === undefined ? undefined : byId.get(selection)
   const selectedArchived = selected && isArchived(selected)
   const preferred = task.workResults?.find(result => result.priority)
   const priorityStep = preferred?.stepId ?? preferred?.current?.stepId
@@ -296,7 +303,7 @@ export function TaskGraph({ task, openFile, initialStep }: { task: FlowTask; ope
       {showingAttempt && <AttemptAgent attempt={attempt} />}
     </button>
   }
-  const detail = selected && <StepDetail key={selected.id} step={selected} task={task} priority={selected.id === priorityStep}
+  const detail = selected && <StepDetail key={selected.id} step={selected} phase={task.phase} byId={byId} priority={selected.id === priorityStep}
     openFile={openFile} onClose={() => select(undefined)} />
   return <>
     {current.length > 0 && <GraphViewport width={width} height={height}>

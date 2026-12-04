@@ -1465,13 +1465,14 @@ export class OfficeEngine {
     return currentSteps(task).some(step => this.advancing.has(this.launchKey(task.id, step.id)))
   }
 
-  advance(task: OfficeTask, launch: boolean, wake: () => void, failed: (error: unknown) => void, recheckBlocked = false): void {
+  advance(task: OfficeTask, launch: boolean, wake: () => void, failed: (error: unknown) => void, recheckBlocked = false): Promise<void> {
+    const pending: Promise<void>[] = []
     const queue = (key: string, work: () => Promise<OfficeTask | undefined>, wakeOnNoChange = false) => {
       if (this.advancing.has(key)) return
       this.advancing.add(key)
-      void work().then(result => {
+      pending.push(work().then(result => {
         if (wakeOnNoChange || (result && result.revision > task.revision)) wake()
-      }, failed).finally(() => this.advancing.delete(key))
+      }, failed).finally(() => this.advancing.delete(key)))
     }
     for (const attempt of this.unconfirmedAttempts(task)) {
       queue('inspect:' + fingerprint(attempt.dispatch.identity), () => this.inspectAttempt(attempt))
@@ -1488,42 +1489,20 @@ export class OfficeEngine {
         return this.get(task.id)
       })
     }
-    if (!launch || task.phase !== 'active') return
-    const priority = task.priority?.deliverable
-    const preferred = priority && isDeliverable(task, priority)
-      ? prioritySteps(task, priority, workFocus(task, priority)?.focusStepIds) : []
-    const preferredIds = new Set(preferred.map(step => step.id))
-    const candidates = [...preferred, ...currentSteps(task).filter(step => !preferredIds.has(step.id))]
-    for (const step of candidates) {
-      if (readiness(task, step, true).status !== 'ready') continue
-      if (step.blocker && !step.retryReason && !recheckBlocked) continue
-      queue(this.launchKey(task.id, step.id), () => this.dispatchStep(task.id, step.id, task.priority?.revision ?? 0, wake),
-        Boolean(step.blocker))
-    }
-  }
-
-  async dispatch(id: string): Promise<OfficeTask> {
-    let task = await this.get(id)
-    const processed = new Set<string>()
-    let priorityRevision = task.priority?.revision
-    while (task.phase === 'active') {
-      if (priorityRevision !== task.priority?.revision) {
-        priorityRevision = task.priority?.revision
-        processed.clear()
-      }
+    if (launch && task.phase === 'active') {
       const priority = task.priority?.deliverable
-      const selected = priority && isDeliverable(task, priority) && prioritySteps(task, priority, workFocus(task, priority)?.focusStepIds)
-        .find((step) => !processed.has(step.id) && readiness(task, step, true).status === 'ready')
-      if (!selected) {
-        await Promise.all(currentSteps(task).filter((step) => !processed.has(step.id))
-          .map((step) => this.dispatchStep(id, step.id, priorityRevision ?? 0)))
-        return this.get(id)
+      const preferred = priority && isDeliverable(task, priority)
+        ? prioritySteps(task, priority, workFocus(task, priority)?.focusStepIds) : []
+      const preferredIds = new Set(preferred.map(step => step.id))
+      const candidates = [...preferred, ...currentSteps(task).filter(step => !preferredIds.has(step.id))]
+      for (const step of candidates) {
+        if (readiness(task, step, true).status !== 'ready') continue
+        if (step.blocker && !step.retryReason && !recheckBlocked) continue
+        queue(this.launchKey(task.id, step.id), () => this.dispatchStep(task.id, step.id, task.priority?.revision ?? 0, wake),
+          Boolean(step.blocker))
       }
-      processed.add(selected.id)
-      await this.dispatchStep(id, selected.id, priorityRevision ?? 0)
-      task = await this.get(id)
     }
-    return task
+    return Promise.all(pending).then(() => undefined)
   }
 
   private async dispatchStep(id: string, stepId: string, priorityRevision: number, progress?: () => void): Promise<OfficeTask | undefined> {
@@ -1630,15 +1609,6 @@ export class OfficeEngine {
       observation = { state: 'unknown', reason: `运行待对账：${message(error)}` }
     }
     return this.report(identity, observation)
-  }
-
-  async reconcile(id: string): Promise<OfficeTask> {
-    const task = await this.get(id)
-    await Promise.all(this.unconfirmedAttempts(task).map(attempt => this.inspectAttempt(attempt)))
-    const current = await this.get(id)
-    if (current.phase === 'stopped') await this.cancelActive(current)
-    await this.recoverPresentation(current)
-    return this.get(id)
   }
 
   async recoverDelivery(id: string): Promise<OfficeTask> {

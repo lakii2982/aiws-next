@@ -685,10 +685,7 @@ type CoreOpenResult = {
 };
 interface CoreOfficeOptions {
   workspace: string;
-  launcher?: string;
   transport?: CoreTransport;
-  leaseRoot?: string;
-  leaseToken?: (jid: string) => string | undefined | Promise<string | undefined>;
 }
 interface OfficeRecord {
   id: string;
@@ -888,8 +885,6 @@ declare class NativeOffice {
 //#region src/office/host.d.ts
 interface OfficeConfig {
   workspaceRoot?: string;
-  launcher?: string;
-  bridgeServer?: string;
   materialRoots?: string[];
 }
 interface ToolSpec<S extends z.ZodType = z.ZodType> {
@@ -968,13 +963,9 @@ declare const name = "aiws-next";
 declare const inject: string[];
 declare const Config: s<Schemastery.ObjectS<NoInfer<{
   workspaceRoot: s<string, string, "plain">;
-  launcher: s<string, string, "plain">;
-  bridgeServer: s<string, string, "plain">;
   materialRoots: s<string[], string[], "plain">;
 }>>, Schemastery.ObjectT<NoInfer<{
   workspaceRoot: s<string, string, "plain">;
-  launcher: s<string, string, "plain">;
-  bridgeServer: s<string, string, "plain">;
   materialRoots: s<string[], string[], "plain">;
 }>>, "plain">;
 declare module '@deepseek-ai/dsh-typert-protocol' {

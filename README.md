@@ -28,7 +28,7 @@ dsh plugin --profile desktop add "git+https://github.com/lakii2982/aiws-next#COM
 
 ## 连接工作区
 
-从 v0.4.0 起，插件安装包同时包含 NEXT、Core 和 Agent Bridge。升级沿用原来的工作区；在 DSH 中配置 `workspaceRoot`，或在启动环境设置 `AIWS_WORKSPACE`。已有配置中的旧 Core 与 Bridge 路径由本版忽略。
+DSH 插件随包安装和更新 Core 与 Agent Bridge。升级时沿用原工作区，在 DSH 中配置 `workspaceRoot`，或在启动环境设置 `AIWS_WORKSPACE`。已有独立 Core 安装的工作区也可以直接指定为 `workspaceRoot`。
 
 ```yaml
 - id: aiws-next
@@ -36,7 +36,13 @@ dsh plugin --profile desktop add "git+https://github.com/lakii2982/aiws-next#COM
     workspaceRoot: /absolute/path/to/Workspace
 ```
 
-Core 使用 Python 3.11 及以上版本。默认由 `uv` 按包内锁文件准备环境；也可用 `AIWS_NEXT_PYTHON` 指向已安装相同依赖的解释器。开发时可在本仓库用 `pnpm core --workspace /absolute/path/to/Workspace init` 初始化新工作区。
+首次使用时，先用插件自带的 Core 初始化工作区。将下面第一个路径换成 DSH 中 `aiws-next` 的实际安装目录，第二个路径与 `workspaceRoot` 一致。已有工作区可直接使用。
+
+```sh
+node /path/to/aiws-next/components/core/run.mjs --workspace /absolute/path/to/Workspace init
+```
+
+从源码运行时，同一入口也可通过 `pnpm core --workspace /absolute/path/to/Workspace init` 调用。Core 默认由 `uv` 按包内锁文件准备 Python 环境，也可设置 `AIWS_NEXT_PYTHON` 指向已安装相同依赖的 Python 3.11 或以上版本。
 
 在「AI Workspace 工作主控」交办。主控可以登记材料、选人、局部改计划、检查登记文件的版本和字节、退回补证、组织独立复核并交付。业务取数、匹配和制表在图中列出的具体执行步骤完成。材料通过 `work_materials` 登记，工作区、桌面、文稿和下载目录以外的路径可通过 `materialRoots` 授权。执行者在步骤中取得固定输入，交回的成果按版本保存。
 
@@ -59,7 +65,7 @@ pnpm install --frozen-lockfile
 pnpm check
 ```
 
-服务端和执行器在 `src/office/`，桌面界面在 `src/office-client/`。提交源码变更时一并提交重建的 `lib/`，使 DSH 能按 Git 提交直接安装。Core 和 Bridge 的源码及回归测试分别在 `components/core` 和 `components/agent-bridge`，后续修订直接提交本仓库。执行 `pnpm test:components` 可复验组件。NEXT 测试位于 `tests/office/`。真实 Core 验收可设置 `AIWS_TEST_CORE_CLI` 和 `AIWS_TEST_CORE_MCP`；真实 Bridge 验收可设置 `AIWS_OFFICE_BRIDGE_SMOKE=1`，并准备已登录的本地代理。
+服务端和执行器在 `src/office/`，桌面界面在 `src/office-client/`。提交源码变更时一并提交重建的 `lib/`，使 DSH 能按 Git 提交直接安装。Core 和 Bridge 的源码及回归测试分别在 `components/core` 和 `components/agent-bridge`，后续修订直接提交本仓库。执行 `pnpm test:components` 可复验组件。NEXT 测试位于 `tests/office/`。设置 `AIWS_OFFICE_TEST_LOCKED=1` 可用包内 Core 在隔离工作区运行集成验收；真实 Bridge 验收可设置 `AIWS_OFFICE_BRIDGE_SMOKE=1`，并准备已登录的本地代理。
 
 发布时同步更新 `package.json` 的版本、重建 `lib/`，然后为该提交推送匹配的 `vX.Y.Z` 标签。预发布标签可使用 `vX.Y.Z-rc.N`。发行工作流会校验版本及构建，生成 `aiws-next.tgz` 和 `SHA256SUMS`，公开 Release 后更新 `market` 分支的索引。市场用户刷新索引后即可获取新版本。
 

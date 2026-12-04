@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { normalizeWorkTags, type OfficeAgent } from './contract.ts'
-import { capabilityLabel, protocolLabel, Timestamp } from './presentation.tsx'
-import { officeRpc, OfficeRpcError, type OfficeConnection } from './rpc.ts'
-import { Button, Muted, Notice, OfficeSurface, Toolbar, useOfficeConnection } from './surface.tsx'
+import { Button, capabilityLabel, Muted, Notice, protocolLabel, Timestamp } from './presentation.tsx'
+import { officeRpc, OfficeRpcError, useOfficeConnection, type OfficeConnection } from './rpc.ts'
 
 const checks = { connected: '连接可用', unavailable: '连接不可用', unverified: '连接待核实' } as const
 
@@ -122,13 +121,12 @@ export function LocalAgents({ connection, onStartWork }: { connection: OfficeCon
     }
   }, [generation, load, local, offline])
 
-  return <OfficeSurface kind="settings" aria-label="本地代理">
-    <Toolbar>
+  return <section className="aiws-office aiws-office-settings" aria-label="本地代理">
+    <header className="aiws-office-toolbar">
       <div><h2>本地代理</h2><Muted>已启用的代理使用本机 CLI 权限，可访问任务目录以外的文件和已登录服务。</Muted></div>
       <Button onClick={onStartWork}>打开工作主控</Button>
-    </Toolbar>
-    {!local && <Notice>请在本机 DSH 桌面管理代理。</Notice>}
-    {local && <>
+    </header>
+    {!local ? <Notice>请在本机 DSH 桌面管理代理。</Notice> : <>
       <div className="aiws-office-toolbar aiws-office-settings-controls">
         <Muted>{busy ? '正在更新…' : '已移除代理的运行记录可在原任务查看。'}</Muted>
         <Button disabled={busy || offline} onClick={() => { void load() }}>刷新列表</Button>
@@ -139,5 +137,5 @@ export function LocalAgents({ connection, onStartWork }: { connection: OfficeCon
         <AgentRow key={agent.id} agent={agent} disabled={busy || offline} change={load} />,
       )}</ul> : agents && <Muted>Agent Bridge 暂未返回可接入的代理。</Muted>}
     </>}
-  </OfficeSurface>
+  </section>
 }

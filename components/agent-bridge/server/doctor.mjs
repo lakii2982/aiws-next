@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import { AGENTS, AGENT_IDS, buildAcpLaunch } from './adapters.mjs';
 import { childEnv, hostPath, which } from './lib/paths.mjs';
-import { canReach, primeProxy, proxyInfo } from './lib/proxy.mjs';
+import { canReach, primeProxy } from './lib/proxy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(HERE, 'bridge.mjs');

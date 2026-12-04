@@ -1,3 +1,4 @@
+import { schedulePass } from './schedule-pass.ts'
 import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { coordinatorPlan, currentWorkVersions, OfficeEngine, stepReason, stepStatus } from '../../src/office/engine.ts'
@@ -120,7 +121,7 @@ it('freezes the first eligible approved route and submits that route only', asyn
     ? { available: true } : { available: false, reason: '旧 Bridge 无配置回执' })
   await f.create()
   await f.save({ reason: '汇总允许原生补位', steps })
-  const task = await f.engine.dispatch(taskId)
+  const task = await schedulePass(f.engine, taskId)
   const step = instance(task, 'report')
   expect(step.spec.executor).toEqual(primary)
   expect(step.attempts).toHaveLength(1)
@@ -131,7 +132,7 @@ it('freezes the first eligible approved route and submits that route only', asyn
   fixed.available.mockResolvedValue({ available: false, reason: '指定入口不可用' })
   await fixed.create()
   await fixed.save({ reason: '用户指定入口', steps: [spec('report', { executor: primary })] })
-  const blocked = instance(await fixed.engine.dispatch(taskId), 'report')
+  const blocked = instance(await schedulePass(fixed.engine, taskId), 'report')
   expect(blocked.attempts).toHaveLength(0)
   expect(blocked.blocker).toBe('指定入口不可用')
 })
@@ -154,7 +155,7 @@ describe('executor routing', () => {
       executor: other, alternateExecutors: [named], routing: { requestedAgentId, workTags: ['报告'] },
     })] })
 
-    const blocked = instance(await f.engine.dispatch(taskId), 'report')
+    const blocked = instance(await schedulePass(f.engine, taskId), 'report')
     expect(blocked.attempts).toHaveLength(0)
     expect(blocked.blocker).toContain(`指定执行器 ${requestedAgentId}`)
     expect(blocked.blocker).toContain('指定入口离线')
@@ -163,7 +164,12 @@ describe('executor routing', () => {
     expect(f.start).not.toHaveBeenCalled()
 
     f.available.mockResolvedValue({ available: true })
-    const resumed = instance(await f.newEngine().dispatch(taskId), 'report')
+    const restarted = f.newEngine()
+    expect(instance(await schedulePass(restarted, taskId), 'report')).toEqual(blocked)
+    expect(f.available).toHaveBeenCalledOnce()
+    expect(f.start).not.toHaveBeenCalled()
+
+    const resumed = instance(await schedulePass(restarted, taskId, { recheckBlocked: true }), 'report')
     expect(resumed.attempts[0]?.dispatch).toMatchObject({
       step: { executor: named }, selectionReason: `真人点名：${requestedAgentId}`,
     })
@@ -178,7 +184,7 @@ describe('executor routing', () => {
       executor: native, alternateExecutors: [bridge('planned')], routing: { requestedAgentId: 'codex' }, outputs: [producerOutput],
     }), spec('summary', { executor: native })] })
 
-    const dispatched = await f.engine.dispatch(taskId)
+    const dispatched = await schedulePass(f.engine, taskId)
     expect(instance(dispatched, 'report').attempts[0]?.dispatch).toMatchObject({
       step: { executor }, selectionReason: '真人点名：codex',
     })
@@ -195,7 +201,7 @@ describe('executor routing', () => {
     await f.save({ reason: '保留原生工具权限', steps: [spec('report', {
       executor: native, routing: { requestedAgentId: 'codex', workTags: ['报告'] },
     })] })
-    const step = instance(await f.engine.dispatch(taskId), 'report')
+    const step = instance(await schedulePass(f.engine, taskId), 'report')
     expect(step.blocker).toContain('指定执行器 codex 无法派工')
     expect(step.attempts).toEqual([])
     expect(f.routeCandidates).not.toHaveBeenCalled()
@@ -222,7 +228,7 @@ describe('executor routing', () => {
       fileCapabilities: ['pdf-text'], outputs: [producerOutput],
     })] })
 
-    const step = instance(await f.engine.dispatch(taskId), 'report')
+    const step = instance(await schedulePass(f.engine, taskId), 'report')
     expect(step.spec.executor).toEqual(native)
     expect(step.attempts[0]?.dispatch).toMatchObject({
       step: { executor: alpha, fileCapabilities: ['pdf-text'] },
@@ -244,7 +250,7 @@ describe('executor routing', () => {
       executor: native, alternateExecutors: [bridge('planned')], routing: { workTags: ['pdf'] },
     })] })
 
-    const step = instance(await f.engine.dispatch(taskId), 'report')
+    const step = instance(await schedulePass(f.engine, taskId), 'report')
     expect(step.attempts[0]?.dispatch).toMatchObject({
       step: { executor: native }, selectionReason: '符合步骤能力与执行条件', routeReason: '缺少 PDF 能力凭证',
     })
@@ -260,7 +266,7 @@ describe('executor routing', () => {
     await f.save({ reason: '保留约束', steps: [spec('report', {
       ...protectedStep, executor: native, routing: { workTags: ['报告'] },
     })] })
-    const step = instance(await f.engine.dispatch(taskId), 'report')
+    const step = instance(await schedulePass(f.engine, taskId), 'report')
     expect(step.attempts[0]?.dispatch.step.executor).toEqual(native)
     expect(f.routeCandidates).not.toHaveBeenCalled()
   })
@@ -277,8 +283,8 @@ describe('executor routing', () => {
       spec('review', { review: [output], dependencies: ['report'], routing, executor: native, alternateExecutors }),
       spec('summary', { inputs: [output], dependencies: ['report'], routing, executor: native, alternateExecutors }),
     ], delivery: { mode: 'formal', outputs: [output] } })
-    await f.engine.dispatch(taskId)
-    const result = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const result = await schedulePass(f.engine, taskId)
     expect(instance(result, 'review').attempts[0]?.dispatch.step.executor).toEqual(native)
     expect(instance(result, 'summary').attempts[0]?.dispatch.step.executor).toEqual(native)
     expect(f.routeCandidates).not.toHaveBeenCalled()
@@ -292,11 +298,11 @@ describe('executor routing', () => {
     f.routeCandidates.mockResolvedValue([{ executor: bridge('tagged'), workTags: ['报告'] }])
     await f.create()
     await f.save({ reason: '原工作范围', steps: [step] })
-    const first = instance(await f.engine.dispatch(taskId), 'report')
+    const first = instance(await schedulePass(f.engine, taskId), 'report')
     f.routeCandidates.mockResolvedValue([])
     await f.save({ reason: '暂改工作范围', steps: [spec('other')] })
     await f.save({ reason: '回到原工作范围', steps: [step] })
-    const reused = instance(await f.newEngine().dispatch(taskId), 'report')
+    const reused = instance(await schedulePass(f.newEngine(), taskId), 'report')
     expect(reused.id).toBe(first.id)
     expect(reused.attempts).toEqual(first.attempts)
     expect(f.start).toHaveBeenCalledOnce()
@@ -314,7 +320,7 @@ describe('executor routing', () => {
 
     await expect(f.engine.reassignStep(taskId, current.revision, change)).rejects.toThrow('真人点名 codex')
     await f.engine.reassignStep(taskId, current.revision, { ...change, requestedAgentId: 'native' })
-    const replaced = instance(await f.engine.dispatch(taskId), 'report')
+    const replaced = instance(await schedulePass(f.engine, taskId), 'report')
     expect(replaced.spec.routing).toEqual({ requestedAgentId: 'native' })
     expect(replaced.attempts[0]?.dispatch).toMatchObject({ step: { executor: native }, selectionReason: '真人点名：native' })
     expect(f.routeCandidates).not.toHaveBeenCalled()
@@ -335,7 +341,7 @@ describe('executor routing', () => {
     })).toThrow('点名新的执行器与解除点名需要分别处理')
     await f.engine.reassignStep(taskId, current.revision, { ...change, releaseRequestedAgent: true })
 
-    const result = await f.engine.dispatch(taskId)
+    const result = await schedulePass(f.engine, taskId)
     const released = instance(result, 'report')
     expect(released.spec.routing).toBeUndefined()
     expect(released.attempts[0]?.dispatch).toMatchObject({ step: { executor: native }, selectionReason: '符合步骤能力与执行条件' })
@@ -386,9 +392,9 @@ describe('formal coverage and fixed source references', () => {
       }]
       return result
     })
-    await f.engine.dispatch(taskId)
-    await f.engine.dispatch(taskId)
-    const task = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    await schedulePass(f.engine, taskId)
+    const task = await schedulePass(f.engine, taskId)
     expect(instance(task, 'review').attempts.at(-1)).toMatchObject({ state: 'failed', reason: expect.stringContaining('覆盖要求 attachment-range') })
     await expect(f.engine.deliver(taskId, task.revision)).rejects.toThrow('尚未验证当前产物')
     expect(f.presenter.present).not.toHaveBeenCalled()
@@ -406,9 +412,9 @@ describe('formal coverage and fixed source references', () => {
       }
       return result
     })
-    await f.engine.dispatch(taskId)
-    await f.engine.dispatch(taskId)
-    const checked = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    await schedulePass(f.engine, taskId)
+    const checked = await schedulePass(f.engine, taskId)
     const attempt = instance(checked, 'review').attempts.at(-1)!
     const evidence = attempt.dispatch.artifacts[0]!
     f.files.set(evidence.location, 'changed after review')
@@ -447,17 +453,21 @@ describe('working versions and priority', () => {
         return availability.promise
       })
     }
-    f.start.mockImplementation(async (dispatch) => ({ state: 'running', actual: actual(dispatch) }))
+    f.start.mockImplementation(async (dispatch) => {
+      const run = actual(dispatch)
+      f.originalRuns.set(dispatch.identity.attemptId, run)
+      return { state: 'running', actual: run }
+    })
     await f.create()
     await f.save({ reason: '最初只需要终态结果', steps: [producer] })
-    const sending = f.engine.dispatch(taskId)
+    const sending = schedulePass(f.engine, taskId)
     if (state === 'claimed') await waiting.promise
     else await sending
     try { await f.save({ reason: '后来需要先看一批', steps: [producer, preview] }) }
     finally { availability.resolve({ available: true }) }
     const initial = await sending
     expect(instance(initial, 'producer').attempts[0]?.dispatch.requiresCheckpoints).toBe(false)
-    const retried = await f.engine.dispatch(taskId)
+    const retried = await schedulePass(f.engine, taskId)
     const original = instance(retried, 'producer').attempts[0]
     const consumer = instance(retried, 'preview')
     if (state === 'claimed') {
@@ -474,7 +484,11 @@ describe('working versions and priority', () => {
   it('opens the first fixed working version while upstream runs and processes a cumulative second batch', async () => {
     const f = fixture()
     f.start.mockImplementation(async dispatch => {
-      if (dispatch.step.id === 'producer') return { state: 'running', actual: actual(dispatch) }
+      if (dispatch.step.id === 'producer') {
+        const run = actual(dispatch)
+        f.originalRuns.set(dispatch.identity.attemptId, run)
+        return { state: 'running', actual: run }
+      }
       if (dispatch.step.id === 'preview-sheet') return {
         state: 'succeeded', actual: actual(dispatch),
         outputs: [{ key: 'table', text: f.files.get(dispatch.artifacts[0]!.location) }],
@@ -495,7 +509,7 @@ describe('working versions and priority', () => {
       ],
       delivery: { mode: 'formal', outputs: [output] },
     })
-    let task = await f.engine.dispatch(taskId)
+    let task = await schedulePass(f.engine, taskId)
     const producer = instance(task, 'producer').attempts[0]!.dispatch
     expect(stepStatus(task, instance(task, 'producer'))).toBe('running')
     expect(stepStatus(task, instance(task, 'preview-sheet'))).toBe('waiting')
@@ -505,7 +519,7 @@ describe('working versions and priority', () => {
     expect(stepStatus(first, instance(first, 'preview-sheet'))).toBe('ready')
     expect(stepStatus(first, instance(first, 'formal-sheet'))).toBe('waiting')
     const restarted = f.newEngine()
-    task = await restarted.dispatch(taskId)
+    task = await schedulePass(restarted, taskId)
     const [v1] = currentWorkVersions(task)
     expect(v1).toMatchObject({
       deliverable: output, covered: ['B: R02'], pending: ['attachments pending'],
@@ -516,7 +530,7 @@ describe('working versions and priority', () => {
     await expect(restarted.deliver(taskId, task.revision)).rejects.toThrow(/当前候选缺少/)
 
     await restarted.reportCheckpoint(producer.identity, makeBatch('second', ['B: R02', 'C: R03']))
-    task = await restarted.dispatch(taskId)
+    task = await schedulePass(restarted, taskId)
     const [v2] = currentWorkVersions(task)
     expect(v2).toMatchObject({ baseWorkVersionId: v1!.id, covered: ['B: R02', 'C: R03'] })
     expect(v2!.id).not.toBe(v1!.id)
@@ -525,8 +539,8 @@ describe('working versions and priority', () => {
     expect(instance(task, 'preview-sheet').attempts).toHaveLength(2)
 
     await restarted.report(producer.identity, succeeded(producer))
-    await restarted.dispatch(taskId)
-    task = await restarted.dispatch(taskId)
+    await schedulePass(restarted, taskId)
+    task = await schedulePass(restarted, taskId)
     const delivered = await restarted.deliver(taskId, task.revision)
     const receipt = delivered.receipts[0]!
     expect(receipt.status).toBe('presented')
@@ -542,7 +556,7 @@ describe('working versions and priority', () => {
       reason: 'draft previews', steps: [spec('formal-sheet', { outputs: [producerOutput] })],
       delivery: { mode: 'draft', outputs: [output] },
     })
-    const running = await f.engine.dispatch(taskId)
+    const running = await schedulePass(f.engine, taskId)
     const { identity } = instance(running, 'formal-sheet').attempts[0]!.dispatch
     const first = makeBatch('batch-one', ['B: R02'], 'table')
     const other = makeBatch('batch-other', ['C: R03'], 'table')
@@ -571,7 +585,7 @@ describe('working versions and priority', () => {
       reason: 'draft previews', steps: [spec('formal-sheet', { outputs: [producerOutput] })],
       delivery: { mode: 'draft', outputs: [output] },
     })
-    const running = await f.engine.dispatch(taskId)
+    const running = await schedulePass(f.engine, taskId)
     const dispatch = instance(running, 'formal-sheet').attempts[0]!.dispatch
     const first = await f.engine.reportCheckpoint(dispatch.identity, makeBatch('before', ['B: R02'], 'table'))
     const [previous] = currentWorkVersions(first)
@@ -582,7 +596,7 @@ describe('working versions and priority', () => {
     expect(currentWorkVersions(current)).toEqual([previous])
   })
 
-  it('dispatches the prerequisite of the new priority first and ignores replay of a superseded request', async () => {
+  it('queues the prerequisite of the new priority first and ignores replay of a superseded request', async () => {
     const f = fixture()
     await f.create()
     const standard = { stepId: 'standard', key: 'table' }
@@ -596,9 +610,13 @@ describe('working versions and priority', () => {
     const current = await f.engine.setPriority(taskId, prior.revision, output, 'message-second')
     const afterReplay = await f.newEngine().setPriority(taskId, original.revision, standard, 'message-first')
     expect(afterReplay).toEqual(current)
-    await f.newEngine().dispatch(taskId)
-    expect(f.start.mock.calls.map(([dispatch]) => dispatch.step.id))
-      .toEqual(['priority-source', 'formal-sheet', 'standard'])
+    const restarted = f.newEngine()
+    await schedulePass(restarted, taskId)
+    expect(f.available.mock.calls[0]?.[0].step.id).toBe('priority-source')
+    expect(new Set(f.start.mock.calls.map(([dispatch]) => dispatch.step.id))).toEqual(new Set(['priority-source', 'standard']))
+    await schedulePass(restarted, taskId)
+    expect(f.start).toHaveBeenCalledTimes(3)
+    expect(f.start.mock.lastCall?.[0].step.id).toBe('formal-sheet')
   })
 
   it('updates the same workbook for a new focus and keeps a late old-focus result out of the current version', async () => {
@@ -608,7 +626,9 @@ describe('working versions and priority', () => {
     f.start.mockImplementation(async dispatch => {
       started.set(dispatch.step.id, dispatch)
       if (['prices', 'slow-C'].includes(dispatch.step.id) || (dispatch.step.id === 'preview' && ++renderCount === 2)) {
-        return { state: 'running', actual: actual(dispatch) }
+        const run = actual(dispatch)
+        f.originalRuns.set(dispatch.identity.attemptId, run)
+        return { state: 'running', actual: run }
       }
       if (dispatch.step.id === 'preview') return {
         state: 'succeeded', actual: actual(dispatch),
@@ -626,14 +646,14 @@ describe('working versions and priority', () => {
       ],
       delivery: { mode: 'formal', outputs: [output] },
     })
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
     const prices = started.get('prices')!
     await f.engine.reportCheckpoint(prices.identity, makeBatch('prices-B', ['B: R02']))
-    const first = await f.engine.dispatch(taskId)
+    const first = await schedulePass(f.engine, taskId)
     expect(currentWorkVersions(first)[0]?.covered).toEqual(['B: R02'])
 
     await f.engine.reportCheckpoint(prices.identity, makeBatch('prices-before-meeting', ['B: R02', 'E: R05']))
-    const rendering = await f.engine.dispatch(taskId)
+    const rendering = await schedulePass(f.engine, taskId)
     const old = started.get('preview')!
     expect(stepStatus(rendering, instance(rendering, 'preview'))).toBe('running')
     await expect(f.engine.setPriority(taskId, rendering.revision, output, 'bad-focus', { focusStepIds: ['unrelated'] }))
@@ -646,7 +666,7 @@ describe('working versions and priority', () => {
     expect(currentWorkVersions(oldResult)[0]?.covered).toEqual(['B: R02'])
 
     await f.engine.reportCheckpoint(prices.identity, makeBatch('prices-BF', ['B: R02', 'F: R06']))
-    const latest = await f.engine.dispatch(taskId)
+    const latest = await schedulePass(f.engine, taskId)
     const [working] = currentWorkVersions(latest)
     expect(started.get('preview')?.workFocus).toEqual(focus)
     expect(working?.covered).toEqual(['B: R02', 'F: R06'])
@@ -677,8 +697,8 @@ describe('working versions and priority', () => {
       ],
       delivery: { mode: 'formal', outputs: [output] },
     })
-    await f.engine.dispatch(taskId)
-    const reviewed = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const reviewed = await schedulePass(f.engine, taskId)
     expect(instance(reviewed, 'review').attempts[0]?.review?.verdict).toBe('pass')
     await expect(f.engine.deliver(taskId, reviewed.revision)).rejects.toThrow('缺少匹配的实际模型和推理强度凭证')
     expect((await f.engine.get(taskId)).receipts).toEqual([])
@@ -704,7 +724,7 @@ it('retains recovered execution errors beside the real run after restart', async
   f.start.mockImplementation(async dispatch => ({ state: 'succeeded', actual: actual(dispatch), troubleshooting }))
   await f.create()
   await f.save({ reason: '核对来源', steps: [spec('source')] })
-  await f.engine.dispatch(taskId)
+  await schedulePass(f.engine, taskId)
   const attempt = projectTask(await f.newEngine().get(taskId)).steps[0]!.attempts[0]!
   expect(attempt).toMatchObject({ state: 'succeeded', runId: expect.any(String), troubleshooting })
 })
@@ -723,8 +743,8 @@ describe('reassigning a failed summary', () => {
       spec('review', { dependencies: ['report'], review: [report] }),
     ], delivery: { mode: 'formal', outputs: [report] } })
     f.start.mockImplementation(async d => d.step.id === 'report' ? { state: 'running', actual: actual(d) } : succeeded(d))
-    await f.engine.dispatch(taskId)
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    await schedulePass(f.engine, taskId)
     const task = await f.engine.get(taskId)
     const attempt = instance(task, 'report').attempts[0]!
     const command = { stepId: 'report', attemptId: attempt.dispatch.identity.attemptId, executor, reason: '超时后只改汇总' }
@@ -744,8 +764,8 @@ describe('reassigning a failed summary', () => {
     expect(instance(first!, 'report').spec.inputs?.map(ref => ref.versionId))
       .toEqual(attempt.dispatch.artifacts.map(item => item.versionId))
     f.start.mockImplementation(async d => succeeded(d))
-    await f.engine.dispatch(taskId)
-    const finished = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const finished = await schedulePass(f.engine, taskId)
     const retried = instance(finished, 'report').attempts.at(-1)!
     expect(retried.dispatch.artifacts).toEqual(attempt.dispatch.artifacts)
     expect(instance(finished, 'review').attempts.at(-1)?.dispatch.reviewArtifacts).toEqual(retried.artifacts)
@@ -771,7 +791,7 @@ describe('reassigning a failed summary', () => {
       spec('report', { dependencies: ['fam-main'], inputs: sources, outputs: [producerOutput] }),
       spec('review', { dependencies: ['report'], review: [report] }),
     ], delivery: { mode: 'formal', outputs: [report] } })
-    const original = await f.engine.dispatch(taskId)
+    const original = await schedulePass(f.engine, taskId)
     const upstream = instance(original, 'fam-main')
     expect(instance(original, 'report').attempts).toHaveLength(0)
     const command = { stepId: 'report', executor, reason: '只改未领取的汇总' }
@@ -781,7 +801,7 @@ describe('reassigning a failed summary', () => {
     expect(instance(changed, 'fam-main')).toEqual(upstream)
     expect(instance(changed, 'report').spec.inputs?.map(ref => ref.versionId))
       .toEqual(upstream.attempts[0]!.artifacts.map(artifact => artifact.versionId))
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
     expect(f.start.mock.calls.map(([d]) => [d.step.id, d.step.executor.model])).toEqual([
       ['fam-main', undefined], ['report', executor.model],
     ])
@@ -797,7 +817,7 @@ describe('reassigning a failed summary', () => {
     })
     await f.create()
     await f.save({ reason: '最初入口', steps: [spec('report')] })
-    const first = f.engine.dispatch(taskId)
+    const first = schedulePass(f.engine, taskId)
     await preparing.promise
     const task = await f.engine.get(taskId)
     const attempt = instance(task, 'report').attempts[0]!
@@ -809,7 +829,7 @@ describe('reassigning a failed summary', () => {
       })
     } finally { availability.resolve({ available: true }) }
     await first
-    const reissued = await f.engine.dispatch(taskId)
+    const reissued = await schedulePass(f.engine, taskId)
     expect(reissued.steps.find(step => step.id === reportStep.id)?.attempts[0]?.state).toBe('not-started')
     expect(instance(reissued, 'report').attempts[0]?.dispatch.step.executor).toEqual(executor)
     expect(f.start).toHaveBeenCalledOnce()
@@ -833,13 +853,13 @@ describe('reassigning a failed summary', () => {
       : dispatch.step.id === 'preview' && dispatch.step.executor.model !== executor.model
         ? { state: 'failed', actual: actual(dispatch), reason: 'timeout' }
         : succeeded(dispatch))
-    const started = await f.engine.dispatch(taskId)
+    const started = await schedulePass(f.engine, taskId)
     const first = instance(started, 'batch').attempts[0]!
     await f.engine.reportCheckpoint(first.dispatch.identity, {
       eventId: 'B-rows', baseWorkVersionId: null, output: { key: 'rows', text: 'B' },
       covered: ['B'], evidence: ['在售视图 R02'],
     })
-    const reportFailed = await f.engine.dispatch(taskId)
+    const reportFailed = await schedulePass(f.engine, taskId)
     const preview = instance(reportFailed, 'preview').attempts[0]!
     const pinned = preview.dispatch.artifacts[0]!
     await f.engine.reassignStep(taskId, reportFailed.revision, {
@@ -858,7 +878,7 @@ describe('reassigning a failed summary', () => {
         executor: { ...executor, model: 'another-worker' }, reason: '继续后续批次',
       })
     }
-    const result = await f.newEngine().dispatch(taskId)
+    const result = await schedulePass(f.newEngine(), taskId)
     const sourceNow = instance(result, 'batch')
     expect(sourceNow.id).not.toBe(pinned.stepId)
     expect(sourceNow.attempts[0]?.state).toBe('running')
@@ -883,7 +903,7 @@ describe('office task scheduling', () => {
     f.start.mockImplementation(async dispatch => ({ state: 'accepted', actual: actual(dispatch), acceptedAt, reason: '执行端排队' }))
     await f.create()
     await f.save({ reason: 'accepted does not mean running', steps: [spec('worker')] })
-    const queued = await f.engine.dispatch(taskId)
+    const queued = await schedulePass(f.engine, taskId)
     const step = instance(queued, 'worker')
     const accepted = step.attempts[0]!
     expect(stepStatus(queued, step)).toBe('accepted')
@@ -891,7 +911,7 @@ describe('office task scheduling', () => {
     expect(accepted.actual?.startedAt).toBeUndefined()
     const original = { ...accepted.actual!, startedAt: '2026-12-03T07:12:01.000Z' }
     f.inspect.mockResolvedValueOnce({ state: 'running', actual: original })
-    const running = await f.newEngine().reconcile(taskId)
+    const running = await schedulePass(f.newEngine(), taskId, { launch: false })
     expect(stepStatus(running, instance(running, 'worker'))).toBe('running')
     const late = await f.engine.report(accepted.dispatch.identity, {
       state: 'accepted', actual: { ...original, startedAt: undefined }, reason: '迟到受理回执',
@@ -956,7 +976,7 @@ describe('office task scheduling', () => {
       await f.save({ reason: '旧计划', steps: [spec('historical', { executor: { kind: 'bridge', agentId: 'local' } })] })
       f.start.mockImplementation(async d => d.step.id === 'historical' ? { state: 'running', actual: actual(d) }
         : d.step.id === 'slow' ? acknowledgement.promise : succeeded(d))
-      const old = await f.engine.dispatch(taskId)
+      const old = await schedulePass(f.engine, taskId)
       const oldRun = instance(old, 'historical').attempts[0]!.actual!
       f.inspect.mockImplementation(async d => d.step.id === 'historical' ? historical.promise : { state: 'unknown' })
       await f.save({ reason: '独立工作可推进', steps: [spec('slow'), spec('ready', { outputs: [producerOutput] }),
@@ -1072,18 +1092,18 @@ describe('office task scheduling', () => {
       dependencies: ['extract', 'prior'],
     })] })
     await f.engine.get(taskId)
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
     expect(f.start).not.toHaveBeenCalled()
     await f.control('continue')
-    const first = f.engine.dispatch(taskId)
-    const second = f.newEngine().dispatch(taskId)
+    const first = schedulePass(f.engine, taskId)
+    const second = schedulePass(f.newEngine(), taskId)
     await bothStarted.promise
     expect(f.start.mock.calls.map(([dispatch]) => dispatch.step.id).sort()).toEqual(['extract', 'prior'])
     returnResult.resolve()
     await Promise.all([first, second])
     const ready = await f.engine.get(taskId)
     expect(stepStatus(ready, instance(ready, 'compose'))).toBe('ready')
-    const completed = await f.engine.dispatch(taskId)
+    const completed = await schedulePass(f.engine, taskId)
     expect(stepStatus(completed, instance(completed, 'compose'))).toBe('completed')
   })
 
@@ -1104,8 +1124,8 @@ describe('office task scheduling', () => {
     await expect(f.engine.savePlan(taskId, original.revision, {
       reason: 'stale', steps: [spec('one')],
     })).rejects.toMatchObject({ code: 'conflict', revision: plan.revision })
-    await f.engine.dispatch(taskId)
-    const before = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const before = await schedulePass(f.engine, taskId)
     const paused = await f.control('pause')
     const after = await f.engine.receiveMaterials(taskId, paused.revision, [
       { ...v1, version: 'v2', location: '/inputs/m2' },
@@ -1130,10 +1150,10 @@ describe('office task scheduling', () => {
     expect(oldBranch.spec.title).toBe('read prior table')
     expect(oldBranch.attempts).toEqual(instance(before, 'old').attempts)
     expect(instance(retitled, 'compose').id).toBe(instance(after, 'compose').id)
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
     expect(f.start).toHaveBeenCalledTimes(3)
     await f.control('continue')
-    const rerun = await f.engine.dispatch(taskId)
+    const rerun = await schedulePass(f.engine, taskId)
     expect(instance(rerun, 'memo').attempts[0]?.dispatch.materials[0]?.version).toBe('v2')
     expect(f.start.mock.calls.filter(([dispatch]) => dispatch.step.id === 'old')).toHaveLength(1)
   })
@@ -1151,8 +1171,8 @@ describe('office task scheduling', () => {
     })
     await f.create(false, [input])
     await f.save({ reason: 'initial', steps: [consume, produce] })
-    await f.engine.dispatch(taskId)
-    const completed = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const completed = await schedulePass(f.engine, taskId)
     const original = instance(completed, 'consume')
     const variant = { ...consume, instructions: 'updated requirements' }
     const replaced = await f.save({ reason: 'change execution', steps: [variant, produce] })
@@ -1165,7 +1185,7 @@ describe('office task scheduling', () => {
     expect(reused.replacedBy).toBeUndefined()
     expect(reused.spec.title).toBe('revised display title')
     expect(stepStatus(reselected, reused)).toBe('completed')
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
     expect(f.start).toHaveBeenCalledTimes(2)
 
     await f.save({ reason: 'change execution again', steps: [variant, produce] })
@@ -1196,17 +1216,17 @@ describe('office task scheduling', () => {
     await f.save({ reason: 'mixed launch', steps: [
       spec('local', { executor: { kind: 'bridge', agentId: 'local' } }), spec('other'),
     ] })
-    const unknown = await f.engine.dispatch(taskId)
+    const unknown = await schedulePass(f.engine, taskId)
     expect(stepStatus(unknown, instance(unknown, 'local'))).toBe('blocked')
     expect(stepStatus(unknown, instance(unknown, 'other'))).toBe('completed')
     const restart = f.newEngine()
-    const recovered = await restart.reconcile(taskId)
+    const recovered = await schedulePass(restart, taskId, { launch: false })
     expect(instance(recovered, 'local').attempts[0]?.actual?.runId).toBe('local-1')
     const launch = instance(recovered, 'local').attempts[0]!
     await restart.report(launch.dispatch.identity, { state: 'unknown', reason: 'connection down' })
-    const recoveredAgain = await restart.reconcile(taskId)
+    const recoveredAgain = await schedulePass(restart, taskId, { launch: false })
     expect(stepStatus(recoveredAgain, instance(recoveredAgain, 'local'))).toBe('running')
-    await restart.dispatch(taskId)
+    await schedulePass(restart, taskId)
     expect(f.start).toHaveBeenCalledTimes(2)
     f.cancel.mockImplementation(async (_dispatch, run) => ({ state: 'running', actual: run }))
     const stopped = await restart.control(taskId, recoveredAgain.revision, 'stop')
@@ -1230,7 +1250,7 @@ describe('office task scheduling', () => {
     })
     await f.create()
     await f.save({ reason: '派工受理与启动状态分别登记', steps: [spec('step')] })
-    const dispatch = f.engine.dispatch(taskId)
+    const dispatch = schedulePass(f.engine, taskId)
     await accepted.promise
     try {
       const staged = projectTask(await f.engine.get(taskId)).steps[0]!
@@ -1252,7 +1272,7 @@ describe('office task scheduling', () => {
     })
     await f.create()
     await f.save({ reason: 'claim fence', steps: [spec('step')] })
-    const launch = f.engine.dispatch(taskId)
+    const launch = schedulePass(f.engine, taskId)
     await checking.promise
     const paused = await f.control('pause')
     expect(instance(paused, 'step').attempts[0]?.state).toBe('claimed')
@@ -1260,7 +1280,7 @@ describe('office task scheduling', () => {
     await launch
     expect(f.start).not.toHaveBeenCalled()
     await f.control('continue')
-    const completed = await f.engine.dispatch(taskId)
+    const completed = await schedulePass(f.engine, taskId)
     expect(instance(completed, 'step').attempts).toHaveLength(1)
     expect(f.start).toHaveBeenCalledTimes(1)
   })
@@ -1270,7 +1290,7 @@ describe('office task scheduling', () => {
     await f.create()
     await f.save({ reason: '一条在跑', steps: [spec('step')] })
     f.start.mockImplementation(async d => ({ state: 'running', actual: actual(d) }))
-    const running = await f.engine.dispatch(taskId)
+    const running = await schedulePass(f.engine, taskId)
     const original = instance(running, 'step').attempts[0]!
     const finished = await f.engine.report(original.dispatch.identity, succeeded(original.dispatch))
     const paused = await f.engine.control(taskId, running.revision, 'pause')
@@ -1290,7 +1310,7 @@ describe('office task scheduling', () => {
     })
     await f.create()
     await f.save({ reason: '在准备材料时暂停', steps: [spec('step')] })
-    const dispatch = f.engine.dispatch(taskId)
+    const dispatch = schedulePass(f.engine, taskId)
     await preparing.promise
     await f.control('pause')
     observation.resolve({ state: 'not-started', reason: '控制期间未发送', retryOnResume: true })
@@ -1298,10 +1318,10 @@ describe('office task scheduling', () => {
     const first = instance(paused, 'step').attempts[0]
     expect(first?.state).toBe('not-started')
     expect(first?.actual).toBeUndefined()
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
     expect(f.start).toHaveBeenCalledOnce()
     await f.control('continue')
-    const resumed = await f.engine.dispatch(taskId)
+    const resumed = await schedulePass(f.engine, taskId)
     expect(instance(resumed, 'step').attempts.map(attempt => attempt.state)).toEqual(['not-started', 'succeeded'])
   })
 
@@ -1317,7 +1337,7 @@ describe('office task scheduling', () => {
     const empty = await f.save({ reason: 'user withdrew the only unstarted step', steps: [] })
     expect(empty.plan?.stepIds).toEqual([])
     expect(stepStatus(empty, empty.steps[0]!)).toBe('withdrawn')
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
     expect(f.start).not.toHaveBeenCalled()
   })
 
@@ -1327,13 +1347,13 @@ describe('office task scheduling', () => {
     f.start.mockResolvedValueOnce(firstFailure)
     await f.create()
     await f.save({ reason: 'initial plan', steps: [spec('step', { outputs: [producerOutput] })] })
-    const uncertain = await f.engine.dispatch(taskId)
+    const uncertain = await schedulePass(f.engine, taskId)
     await expect(f.engine.retry(taskId, uncertain.revision, 'step', 'retry requested')).rejects.toMatchObject({ code: 'blocked' })
     f.inspect.mockResolvedValueOnce({ state: 'not-started', reason: 'no submission reached provider' })
-    const confirmed = await f.engine.reconcile(taskId)
+    const confirmed = await schedulePass(f.engine, taskId, { launch: false })
     const approvedRetry = await f.engine.retry(taskId, confirmed.revision, 'step', 'retry original work')
     expect(stepStatus(approvedRetry, instance(approvedRetry, 'step'))).toBe('ready')
-    const completed = await f.engine.dispatch(taskId)
+    const completed = await schedulePass(f.engine, taskId)
     const [old, next] = instance(completed, 'step').attempts
     expect(old?.state).toBe('not-started')
     expect(next?.state).toBe('succeeded')
@@ -1349,8 +1369,8 @@ describe('office task scheduling', () => {
       spec('initial', { outputs: [producerOutput] }),
       spec('later', { dependencies: ['initial'], outputs: [producerOutput] }),
     ], delivery: { mode: 'draft', outputs: [{ stepId: 'later', key: 'table' }] } })
-    await f.engine.dispatch(taskId)
-    const done = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const done = await schedulePass(f.engine, taskId)
     const first = instance(done, 'initial').attempts[0]!
     const late = await f.engine.report(first.dispatch.identity, { state: 'running', actual: first.actual! })
     expect(stepStatus(late, instance(late, 'initial'))).toBe('completed')
@@ -1368,7 +1388,7 @@ describe('office task delivery', () => {
     const producer = spec('draft', { outputs: [producerOutput] })
     await f.create()
     await f.save({ reason: 'original work', steps: [producer] })
-    const produced = await f.engine.dispatch(taskId)
+    const produced = await schedulePass(f.engine, taskId)
     const original = instance(produced, 'draft').attempts[0]!.artifacts[0]!
     const pinned = { stepId: 'draft', key: 'table', versionId: original.versionId }
     const corrected = { stepId: 'repair', key: 'table' }
@@ -1394,16 +1414,16 @@ describe('office task delivery', () => {
     }])
 
     f.files.set(original.location, 'changed original')
-    const affected = await f.engine.dispatch(taskId)
+    const affected = await schedulePass(f.engine, taskId)
     expect(f.start.mock.calls.map(([work]) => work.step.id)).toEqual(['draft', 'draft'])
     expect(stepStatus(affected, instance(affected, 'repair'))).toBe('blocked')
     expect(instance(affected, 'draft').attempts[0]?.artifacts[0]?.versionId).not.toBe(original.versionId)
 
     f.files.set(original.location, 'expected content')
-    const revised = await f.engine.dispatch(taskId)
+    const revised = await schedulePass(f.engine, taskId, { recheckBlocked: true })
     expect(instance(revised, 'repair').attempts[0]?.dispatch.artifacts).toEqual([original])
     expect(instance(revised, 'old-review').attempts[0]?.dispatch.reviewArtifacts).toEqual([original])
-    const rechecked = await f.engine.dispatch(taskId)
+    const rechecked = await schedulePass(f.engine, taskId)
     const verification = instance(rechecked, 'recheck').attempts[0]!
     expect(verification.dispatch.artifacts).toEqual([original])
     expect(verification.dispatch.reviewArtifacts).toEqual(instance(rechecked, 'repair').attempts[0]?.artifacts)
@@ -1430,7 +1450,7 @@ describe('office task delivery', () => {
     })
     await f.create()
     await f.save({ reason: 'first work', steps: [draft], delivery })
-    const produced = await f.engine.dispatch(taskId)
+    const produced = await schedulePass(f.engine, taskId)
     const attempt = instance(produced, 'draft').attempts[0]!
     expect(attempt.state).toBe('succeeded')
     expect(attempt.artifacts).toHaveLength(1)
@@ -1441,7 +1461,7 @@ describe('office task delivery', () => {
       reason: 'add independent review',
       steps: [draft, spec('review', { dependencies: ['draft'], review: [subject] })], delivery,
     })
-    const reviewed = await f.engine.dispatch(taskId)
+    const reviewed = await schedulePass(f.engine, taskId)
     const done = await f.engine.deliver(taskId, reviewed.revision)
     expect(done.receipts[0]?.artifacts).toEqual(attempt.artifacts)
     expect(f.start.mock.calls.map(([work]) => work.step.id)).toEqual(['draft', 'review'])
@@ -1457,7 +1477,7 @@ describe('office task delivery', () => {
     const trustedReviewRequirements = '最新真人要求：没有明确来源的期限保持为空。'
     const delivery = { mode: 'formal' as const, outputs: [subject] }
     await f.save({ reason: 'first plan', steps: [draft, { ...review, trustedReviewRequirements }], delivery })
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
 
     const corrected = { ...draft, instructions: 'use the corrected workbook rules' }
     await f.save({ reason: 'confirmed correction', steps: [corrected, { ...review, trustedReviewRequirements }], delivery })
@@ -1471,8 +1491,8 @@ describe('office task delivery', () => {
       }
       return result
     })
-    await f.engine.dispatch(taskId)
-    const inspected = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const inspected = await schedulePass(f.engine, taskId)
     const plan = coordinatorPlan(inspected)!
     expect(plan.steps).toEqual([corrected, review])
     expect(instance(inspected, 'review').attempts[0]?.dispatch.step.trustedReviewRequirements).toBe(trustedReviewRequirements)
@@ -1501,8 +1521,8 @@ describe('office task delivery', () => {
       ],
       delivery: { mode: 'formal', outputs: [subject] },
     })
-    await f.engine.dispatch(taskId)
-    const reviewed = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const reviewed = await schedulePass(f.engine, taskId)
     const delivered = await f.engine.deliver(taskId, reviewed.revision)
     expect(delivered.receipts[0]?.status).toBe('presented')
     const location = delivered.receipts[0]!.artifacts[0]!.location
@@ -1532,8 +1552,8 @@ describe('office task delivery', () => {
       ],
       delivery: { mode: 'formal', outputs: [subject] },
     })
-    await f.engine.dispatch(taskId)
-    const reviewed = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const reviewed = await schedulePass(f.engine, taskId)
     const initial = await f.engine.deliver(taskId, reviewed.revision)
     const old = initial.receipts[0]!
     expect(old.status).toBe(status)
@@ -1542,7 +1562,7 @@ describe('office task delivery', () => {
       : { ...v1, reference: 'source rows R01–R06, previously R01–R03' }
     const changed = await f.engine.receiveMaterials(taskId, initial.revision, [v2], 'additional source rows in review')
     await expect(f.newEngine().deliver(taskId, reviewed.revision)).rejects.toThrow('尚未验证当前产物')
-    const refreshed = await f.engine.dispatch(taskId)
+    const refreshed = await schedulePass(f.engine, taskId)
     expect(instance(refreshed, 'review').attempts[0]?.dispatch.materials).toEqual([v2])
     await expect(f.newEngine().deliver(taskId, reviewed.revision)).rejects.toMatchObject({ code: 'conflict' })
     const latest = await f.newEngine().deliver(taskId, refreshed.revision)
@@ -1572,16 +1592,16 @@ describe('office task delivery', () => {
     ]
     await f.create()
     await f.save({ reason: 'pass or repair', steps, delivery: { mode: 'formal', outputs: [original, fixed] } })
-    const produced = await f.engine.dispatch(taskId)
+    const produced = await schedulePass(f.engine, taskId)
     await expect(f.engine.deliver(taskId, produced.revision)).rejects.toThrow('交付分支尚未获得独立复核结论')
-    const reviewed = await f.engine.dispatch(taskId)
+    const reviewed = await schedulePass(f.engine, taskId)
     const delivered = await f.engine.deliver(taskId, reviewed.revision)
     const repeated = await f.engine.deliver(taskId, delivered.revision)
     expect(repeated.receipts).toEqual(delivered.receipts)
     expect(delivered.receipts).toHaveLength(1)
     expect(delivered.receipts[0]?.artifacts).toEqual(instance(reviewed, 'draft').attempts[0]?.artifacts)
     expect(delivered.receipts[0]?.reviews).toEqual([instance(reviewed, 'review').attempts[0]?.review])
-    await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
     expect(f.start.mock.calls.map(([work]) => work.step.id)).toEqual(['draft', 'review'])
     expect(f.presenter.present).toHaveBeenCalledTimes(1)
 
@@ -1600,8 +1620,8 @@ describe('office task delivery', () => {
       spec('draft', { outputs: [producerOutput] }),
       spec('review', { dependencies: ['draft'], review: [ref], materials: [source.id] }),
     ], delivery: { mode: 'formal', outputs: [ref] } })
-    await f.engine.dispatch(taskId)
-    const reviewed = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const reviewed = await schedulePass(f.engine, taskId)
     const waiting = deferred<void>()
     const release = deferred<void>()
     f.presenter.present.mockImplementationOnce(async (receipt, commit) => {
@@ -1629,7 +1649,7 @@ describe('office task delivery', () => {
       reason: change === 'pause' ? '任务当前未允许交付' : '复核步骤 review 尚未验证当前产物',
     })
     expect(finished.receipts[0]?.presentationCommittedAt).toBeUndefined()
-    await f.newEngine().reconcile(taskId)
+    await schedulePass(f.newEngine(), taskId, { launch: false })
     expect(f.presenter.present).toHaveBeenCalledTimes(1)
   })
 
@@ -1641,8 +1661,8 @@ describe('office task delivery', () => {
       spec('draft', { outputs: [producerOutput] }),
       spec('review', { dependencies: ['draft'], review: [ref] }),
     ], delivery: { mode: 'formal', outputs: [ref] } })
-    await f.engine.dispatch(taskId)
-    const reviewed = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const reviewed = await schedulePass(f.engine, taskId)
     const committed = deferred<void>()
     const release = deferred<void>()
     f.presenter.present.mockImplementationOnce(async (_receipt, commit) => {
@@ -1663,7 +1683,7 @@ describe('office task delivery', () => {
     const interrupted = await presenting
     expect(interrupted.phase).toBe('paused')
     expect(interrupted.receipts[0]?.status).toBe('pending')
-    const recovered = await f.newEngine().reconcile(taskId)
+    const recovered = await schedulePass(f.newEngine(), taskId, { launch: false })
     expect(recovered.phase).toBe('paused')
     expect(recovered.receipts[0]).toMatchObject({
       id: interrupted.receipts[0]?.id,
@@ -1671,7 +1691,7 @@ describe('office task delivery', () => {
       presentationCommittedAt: interrupted.receipts[0]?.presentationCommittedAt,
     })
     expect(f.published.size).toBe(1)
-    await f.newEngine().reconcile(taskId)
+    await schedulePass(f.newEngine(), taskId, { launch: false })
     expect(f.presenter.present).toHaveBeenCalledTimes(2)
   })
 
@@ -1684,9 +1704,9 @@ describe('office task delivery', () => {
       spec('review', { dependencies: ['draft'], review: [ref] }),
     ], delivery: { mode: 'formal', outputs: [ref] } }
     await f.save(plan)
-    const produced = await f.engine.dispatch(taskId)
+    const produced = await schedulePass(f.engine, taskId)
     await expect(f.engine.deliver(taskId, produced.revision)).rejects.toMatchObject({ code: 'blocked' })
-    const reviewed = await f.engine.dispatch(taskId)
+    const reviewed = await schedulePass(f.engine, taskId)
     const output = instance(reviewed, 'draft').attempts[0]?.artifacts[0]!
     const review = instance(reviewed, 'review').attempts[0]?.review
     expect(review?.actual.runId).not.toBe(output.attemptId)
@@ -1703,7 +1723,7 @@ describe('office task delivery', () => {
     expect(pending.receipts[0]).toMatchObject({ sessionId: 'original-chat', status: 'pending' })
     const stopped = await f.control('stop')
     expect(stopped.phase).toBe('stopped')
-    const recovered = await f.newEngine().reconcile(taskId)
+    const recovered = await schedulePass(f.newEngine(), taskId, { launch: false })
     expect(recovered.receipts[0]).toMatchObject({
       status: 'presented', presentationId: 'actual original-chat message',
     })
@@ -1732,16 +1752,16 @@ describe('office task delivery', () => {
       spec('recheck', { dependencies: ['repair'], review: [fixed] }),
     ]
     await f.save({ reason: 'produce draft then review', steps, delivery: { mode: 'draft', outputs: [original] } })
-    const draft = await f.engine.dispatch(taskId)
+    const draft = await schedulePass(f.engine, taskId)
     const delivered = await f.engine.deliver(taskId, draft.revision)
     expect(delivered.receipts[0]?.mode).toBe('draft')
     await f.save({ reason: 'user asks for formal result', steps, delivery: { mode: 'formal', outputs: [fixed] } })
-    const rejected = await f.engine.dispatch(taskId)
+    const rejected = await schedulePass(f.engine, taskId)
     expect(stepStatus(rejected, instance(rejected, 'review'))).toBe('completed')
     expect(stepStatus(rejected, instance(rejected, 'repair'))).toBe('ready')
     await expect(f.engine.deliver(taskId, rejected.revision)).rejects.toMatchObject({ code: 'blocked' })
-    await f.engine.dispatch(taskId)
-    const rechecked = await f.engine.dispatch(taskId)
+    await schedulePass(f.engine, taskId)
+    const rechecked = await schedulePass(f.engine, taskId)
     const final = await f.engine.deliver(taskId, rechecked.revision)
     const [draftReceipt, formalReceipt] = final.receipts
     expect(formalReceipt?.mode).toBe('formal')

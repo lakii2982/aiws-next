@@ -28,7 +28,9 @@ it('checks fixed file identity before exposing bytes to a processing tool', asyn
 const useBundledRuntime = process.env.AIWS_OFFICE_TEST_LOCKED === '1'
 it.skipIf(!useBundledRuntime && !process.env.AIWS_OFFICE_PYTHON)('builds and independently reads a real workbook through the scoped Python', async () => {
   const signal = new AbortController().signal
-  if (useBundledRuntime) {
+  const override = process.env.AIWS_OFFICE_PYTHON
+  if (override) expect(await resolveOfficePython()).toBe(override)
+  else {
     const { stdout } = await promisify(execFile)(process.execPath, [bundledCore, '--python-path'])
     expect(await resolveOfficePython()).toBe(stdout.trim())
   }

@@ -2,9 +2,20 @@ import json
 import asyncio
 import os
 import sys
+from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from aiws.core import Workspace
+
+
+def bundled_mcp(workspace):
+    core = Path(__file__).resolve().parents[2]
+    return StdioServerParameters(
+        command='node',
+        args=[str(core / 'run.mjs'), '--mcp'],
+        env={**os.environ, 'AIWS_NEXT_PYTHON': sys.executable, 'AIWS_WORKSPACE': str(workspace)},
+    )
+
 
 def payload(result):
     assert not result.isError, result
@@ -14,11 +25,14 @@ def test_real_stdio(tmp_path):
     w=Workspace(tmp_path);w.init();p=w.project_create('MCP')
     w.path(p['path']+'/资料/source.txt').write_text('MCP采购周期30天')
     async def run():
-        params=StdioServerParameters(command=sys.executable,args=['-m','aiws.mcp_server_entry'],env={**os.environ,'AIWS_WORKSPACE':str(tmp_path)})
+        params=bundled_mcp(tmp_path)
         async with stdio_client(params) as (read,write):
             async with ClientSession(read,write) as session:
                 await session.initialize()
-                tools=await session.list_tools();assert {'list_jobs','resume_job','save_artifact','receive_source','save_memory_note','list_memory_notes','report_issue'} <= {t.name for t in tools.tools}
+                tools=await session.list_tools()
+                names={t.name for t in tools.tools}
+                assert {'list_jobs','resume_job','save_artifact','receive_source','save_memory_note','list_memory_notes','report_issue'} <= names
+                assert names.isdisjoint({'upgrade_core','verify_desktop_binding'})
                 search_tool=next(tool for tool in tools.tools if tool.name=='search_sources')
                 assert {'scope','project_id'} <= set(search_tool.inputSchema['properties'])
                 assert 'project_ids' not in search_tool.inputSchema['properties']
@@ -86,6 +100,9 @@ def test_real_stdio(tmp_path):
                 assert overview['result']['total_tasks']==1
                 preview=payload(await session.call_tool('report_issue',{'title':'MCP 预览','details':'只预览不提交'}))
                 assert preview['ok'] and preview['result']['requires_confirmation'] is True
+                manifest = Path(__file__).resolve().parents[4] / 'package.json'
+                version = json.loads(manifest.read_text(encoding='utf-8'))['version']
+                assert f'- 框架版本: {version}\n' in preview['result']['issue']['body']
                 assert str(tmp_path) not in preview['result']['issue']['body']
     asyncio.run(run())
 
@@ -93,8 +110,7 @@ def test_real_stdio(tmp_path):
 def test_stdio_checkpoint_schema_and_write_revision(tmp_path):
     w=Workspace(tmp_path);w.init();project=w.project_create('检查点')
     async def run():
-        params=StdioServerParameters(command=sys.executable,args=['-m','aiws.mcp_server_entry'],
-                                     env={**os.environ,'AIWS_WORKSPACE':str(tmp_path)})
+        params=bundled_mcp(tmp_path)
         async with stdio_client(params) as (read,write):
             async with ClientSession(read,write) as session:
                 await session.initialize()
@@ -142,7 +158,7 @@ def test_open_work_stdio(tmp_path):
     (w.path(p['path']+'/资料/.DS_Store')).write_text('macOS metadata')
     (w.path(p['path']+'/资料/~$报价.xlsx')).write_text('Office lock')
     async def run():
-        params=StdioServerParameters(command=sys.executable,args=['-m','aiws.mcp_server_entry'],env={**os.environ,'AIWS_WORKSPACE':str(tmp_path)})
+        params=bundled_mcp(tmp_path)
         async with stdio_client(params) as (read,write):
             async with ClientSession(read,write) as session:
                 await session.initialize()

@@ -1,7 +1,7 @@
 import { bundledCore } from './components.ts'
 import { spawn } from 'node:child_process'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { mkdir, open, opendir, readFile, realpath, rename, stat, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from 'node:util'
 import lockfile from 'proper-lockfile'
 import { stepStatus } from './engine.ts'
 import type { OfficeTask, StepStatus } from './engine.ts'
+import { sha256 } from './files.ts'
 
 type RecordValue = Record<string, unknown>
 const object = (value: unknown): RecordValue =>
@@ -45,16 +46,14 @@ export class CoreMcpTransport implements CoreTransport {
   private readonly pending = new Map<number, PendingRpc>()
   private closed = false
 
-  constructor(private readonly launcher: string, private readonly workspace: string,
-    private readonly timeoutMs = 185_000) {}
+  constructor(private readonly workspace: string, private readonly timeoutMs = 185_000) {}
 
   private connect(): Promise<void> {
     if (this.closed) return Promise.reject(new CoreError('ENTRY_UNAVAILABLE', 'Core connection is closed'))
     if (this.ready) return this.ready
-    const bundled = this.launcher === bundledCore
-    const child = spawn(bundled ? process.execPath : this.launcher, bundled ? [bundledCore, '--mcp'] : ['--mcp'], {
+    const child = spawn(process.execPath, [bundledCore, '--mcp'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(bundled ? { ELECTRON_RUN_AS_NODE: '1' } : {}), AIWS_WORKSPACE: this.workspace },
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', AIWS_WORKSPACE: this.workspace },
     })
     this.child = child
     let buffer = ''
@@ -104,7 +103,7 @@ export class CoreMcpTransport implements CoreTransport {
       protocolVersion: '2024-11-05',
       capabilities: {},
       clientInfo: { name: 'AI Workspace NEXT', version: '1.0.0' },
-    }, bundled ? this.timeoutMs : Math.min(this.timeoutMs, 10_000)).then(response => {
+    }).then(response => {
       if (!str(object(response).protocolVersion)) throw new CoreError('CORE_PROTOCOL', 'Core MCP setup was incomplete')
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`)
     }).catch(error => {
@@ -114,15 +113,14 @@ export class CoreMcpTransport implements CoreTransport {
     return this.ready
   }
 
-  private request(child: ChildProcessWithoutNullStreams, method: string, params: RecordValue,
-    timeoutMs = this.timeoutMs): Promise<unknown> {
+  private request(child: ChildProcessWithoutNullStreams, method: string, params: RecordValue): Promise<unknown> {
     const id = ++this.nextId
     return new Promise((resolveRequest, reject) => {
       const message = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(new CoreError('TIMEOUT', `${method} did not return a receipt from Core`))
-      }, timeoutMs)
+      }, this.timeoutMs)
       this.pending.set(id, { resolve: resolveRequest, reject, timer })
       child.stdin.write(message)
     })
@@ -139,7 +137,7 @@ export class CoreMcpTransport implements CoreTransport {
     if (typeof envelope.ok !== 'boolean' && Array.isArray(mcp.content)) {
       const part = mcp.content.map(object).find(item => item.type === 'text')
       if (mcp.isError && part?.text === 'Unknown tool: ' + operation) {
-        throw new CoreError('UNSUPPORTED_CORE', `当前工作区选用的 Core 版本缺少 ${operation}。请在该工作区选择支持办公编排的 Core 发布，再恢复本次交办。`)
+        throw new CoreError('UNSUPPORTED_CORE', `插件内置的 Core 缺少 ${operation}。请在 DSH 中更新 AI Workspace NEXT 后续办。`)
       }
       try { envelope = object(JSON.parse(str(part?.text) ?? '')) } catch { /* reported as protocol error below */ }
     }
@@ -179,10 +177,7 @@ export type CoreOpenResult =
 
 export interface CoreOfficeOptions {
   workspace: string
-  launcher?: string
   transport?: CoreTransport
-  leaseRoot?: string
-  leaseToken?: (jid: string) => string | undefined | Promise<string | undefined>
 }
 
 interface OfficeRecord { id: string; projectId: string; revision: number; intent: string }
@@ -209,8 +204,6 @@ export function within(root: string, path: string): boolean {
   const offset = relative(root, path)
   return offset !== '..' && !offset.startsWith(`..${sep}`) && !isAbsolute(offset)
 }
-
-export const sha256 = (bytes: string | Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
 
 /** Check both the selected path and the open descriptor before returning any bytes. */
 export async function readScopedFile(path: string, roots: readonly string[]): Promise<Buffer> {
@@ -246,8 +239,7 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
   constructor(private readonly options: CoreOfficeOptions) {
     if (!isAbsolute(options.workspace)) throw new CoreError('INVALID_SCOPE', 'An absolute Core workspace path is required')
     this.workspace = resolve(options.workspace)
-    const launcher = options.launcher ?? bundledCore
-    this.transport = options.transport ?? new CoreMcpTransport(launcher, this.workspace)
+    this.transport = options.transport ?? new CoreMcpTransport(this.workspace)
   }
 
   close(): void { this.transport.close?.() }
@@ -345,7 +337,7 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
       }
       expectedJob ??= recovered[0] as string | undefined
     } catch (error) {
-      if (coreCode(error, 'UNSUPPORTED_CORE')) throw new CoreError('UNSUPPORTED_CORE', '当前 Core 版本不支持按绑定会话修复任务载荷。请切换到支持 reconcile_job_payload 的 Core 后续办。')
+      if (coreCode(error, 'UNSUPPORTED_CORE')) throw new CoreError('UNSUPPORTED_CORE', '插件内置的 Core 不支持按绑定会话修复任务载荷。请在 DSH 中更新 AI Workspace NEXT 后续办。')
       if (!coreCode(error, 'TIMEOUT', 'ENTRY_UNAVAILABLE')) throw error
       if (!expectedJob) throw new CoreError('WRITE_UNCONFIRMED', 'Core 对账回执丢失，无法确认原任务号。')
       unknownReceipt = true
@@ -521,7 +513,7 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
         })
         return isDeepStrictEqual(this.decode(jid, payload).state, persisted)
       } catch (error) {
-        if (coreCode(error, 'LEASE_REQUIRED') && !this.options.leaseToken) {
+        if (coreCode(error, 'LEASE_REQUIRED')) {
           await this.acquireLease(jid, token)
           continue
         }
@@ -542,9 +534,7 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
 
   private leaseFile(jid: string): string {
     if (!/^JOB-\d+$/.test(jid)) throw new CoreError('INVALID_ARGUMENT', 'Invalid Core task identity')
-    const root = this.options.leaseRoot ?? join(this.workspace, '.workspace', 'next-office-leases')
-    if (!isAbsolute(root)) throw new CoreError('INVALID_SCOPE', 'The Core lease directory must be absolute')
-    return join(root, `${jid}.json`)
+    return join(this.workspace, '.workspace', 'next-office-leases', `${jid}.json`)
   }
 
   private async localLease(jid: string): Promise<CoreLease | undefined> {
@@ -565,7 +555,6 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
   }
 
   private async leaseToken(jid: string): Promise<string | undefined> {
-    if (this.options.leaseToken) return this.options.leaseToken(jid)
     const lease = await this.localLease(jid)
     return lease && lease.expires * 1_000 > Date.now() ? lease.token : undefined
   }
@@ -680,7 +669,7 @@ export class CoreOffice<T extends OfficeRecord = OfficeTask> {
     try {
       result = await receive(token)
     } catch (error) {
-      if (!coreCode(error, 'LEASE_REQUIRED') || this.options.leaseToken) throw error
+      if (!coreCode(error, 'LEASE_REQUIRED')) throw error
       result = await receive(await this.acquireLease(jid, token))
     }
     const path = str(result.path)

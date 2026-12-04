@@ -80,10 +80,6 @@ export function hostPath() {
   return resolved;
 }
 
-export function resetPathCache() {
-  cachedPath = null;
-}
-
 /**
  * Resolve an executable the way `which` would, across the host PATH.
  * Returns an absolute path, or null.

@@ -1,3 +1,4 @@
+import { schedulePass } from './schedule-pass.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -216,7 +217,11 @@ describe('office host intake', () => {
           await writeFile(join(dispatch.outputLocation, '缺价清单.csv'), bytes)
           return { state: 'succeeded', actual: run('maker-worker'), outputs: [{ key: 'table', location: '缺价清单.csv' }] }
         },
-        async inspect() { return { state: 'unknown' } },
+        async inspect(dispatch) {
+          return dispatch.step.id === 'source'
+            ? { state: 'running', actual: run(worker.id) }
+            : { state: 'unknown' }
+        },
       }, files, { async find() { return undefined }, async present() { throw new Error('formal work still pending') } })
       const created = await engine.create({ id: firstTask.jid, projectId: firstTask.projectId, sessionId: original,
         requestId: 'first', intent: '向会议交付可查出处的缺价清单，其余按正式流程完成。', planOnly: false })
@@ -233,7 +238,7 @@ describe('office host intake', () => {
           step('formal', { outputs: [...table], dependencies: ['source'], inputs: [{ stepId: 'source', key: 'batch' }] }),
         ],
       })
-      const initial = await engine.dispatch(created.id)
+      const initial = await schedulePass(engine, created.id)
       const dispatch = initial.steps.find(step => step.spec.id === 'source')!.attempts[0]!.dispatch
       const assignment = { dispatch, work: await files.prepare(dispatch) }
       const bound = (sessionId: string) => sessionId === original ? firstTask : undefined
@@ -258,7 +263,7 @@ describe('office host intake', () => {
       liveWorker = worker
       await expect(update.execute(updateArgs, signal)).resolves.toMatchObject({ recorded: true, disposition: 'candidate' })
       expect(schedule).toHaveBeenCalledWith(created.id, 0)
-      await engine.dispatch(created.id)
+      await schedulePass(engine, created.id)
       const snapshot = await host.snapshot(original)
       expect(snapshot.state).toBe('bound')
       if (snapshot.state !== 'bound') throw new Error('missing bound task')

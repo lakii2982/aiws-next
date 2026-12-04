@@ -16,8 +16,6 @@ export const name = 'aiws-next'
 export const inject = ['agents', 'tools', 'systemPrompt']
 export const Config = s.object({
   workspaceRoot: s.string().description('标准 AI Workspace 工作区的绝对路径'),
-  launcher: s.string().description('兼容已保存的旧设置。当前运行本插件的 Core。'),
-  bridgeServer: s.string().description('兼容已保存的旧设置。当前运行本插件的 Agent Bridge。'),
   materialRoots: s.array(s.string()).description('登记本地材料时可使用的额外绝对目录'),
 })
 
