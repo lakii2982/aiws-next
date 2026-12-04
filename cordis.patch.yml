@@ -6,47 +6,11 @@
       config:
         id: aiws-next-work-controller
         name: AI Workspace 工作主控
-        description: 查询资料、处理交办、调度子代理并交付成果。
+        description: 登记材料、编排步骤、核验证据并交付成果。
         order: 92
         plugins:
           - id: ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
-          - &tool-bash
-            id: tool-bash
-            name: '@deepseek-ai/dsh-tool-bash'
-            disabled: !!js process.platform === 'win32'
-          - &tool-pwsh
-            id: tool-pwsh
-            name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
-          - &tool-fs
-            id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              applyPatch: false
-          - &tool-fs-search
-            id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - &tool-jobs
-            id: tool-jobs
-            name: '@deepseek-ai/dsh-tool-jobs'
-          - &skill-filesystem
-            id: skill-filesystem
-            name: '@deepseek-ai/dsh-skill-filesystem'
-          - &tool-skill
-            id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
-          - &tool-web
-            id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              fetch: true
-              searchTimeoutMs: 60000
-          - &tool-office
-            id: tool-office
-            name: '@deepseek-ai/dsh-tool-office'
     - id: aiws-next-step
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -55,12 +19,30 @@
         description: 主动取数、处理文件、制作成果或独立复核。
         order: 93
         plugins:
-          - *tool-bash
-          - *tool-pwsh
-          - *tool-fs
-          - *tool-fs-search
-          - *tool-jobs
-          - *skill-filesystem
-          - *tool-skill
-          - *tool-web
-          - *tool-office
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'

@@ -1,6 +1,6 @@
 {
   "name": "aiws-next",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Office task orchestration, independent review and delivery for DeepSeek Harness.",
   "license": "MIT",
   "repository": {
@@ -30,6 +30,14 @@
   },
   "files": [
     "lib",
+    "components/core/run.mjs",
+    "components/core/LICENSE",
+    "components/core/engine/aiws/*.py",
+    "components/core/engine/requirements.lock",
+    "components/core/engine/pyproject.toml",
+    "components/core/engine/workspace_rules.md",
+    "components/core/engine/skills",
+    "components/agent-bridge/server",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
@@ -56,7 +64,9 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm test && pnpm build && node --check lib/index.js"
+    "check": "pnpm typecheck && pnpm test && pnpm build && node --check lib/index.js",
+    "core": "node components/core/run.mjs",
+    "test:components": "sh scripts/test-components.sh"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",

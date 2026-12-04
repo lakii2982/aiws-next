@@ -1,6 +1,6 @@
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { Dispatch, OfficeArtifact } from '../../src/office/engine.ts'
 import { OfficeFiles, pinFile, sha256, type WorkPackage } from '../../src/office/files.ts'
@@ -85,6 +85,38 @@ describe('office worker output reports', () => {
       await pinFile(join(cwd, path), bytes)
       const work: WorkPackage = { cwd, prompt: '', inputs: [{ name: 'source.txt', version: 'v1', path }] }
       await expect(files.workerInputPreview(work, path)).resolves.toEqual({ byteLength: bytes.length, sha256: sha256(bytes) })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('opens same-name working versions as independent checked files and preserves edited copies', async () => {
+    const root = await mkdtemp(join(await realpath(tmpdir()), 'aiws-open-version-'))
+    try {
+      const files = new OfficeFiles(root)
+      const identity = { taskId: 'JOB-123', stepId: 'build', attemptId: 'build-1' }
+      const register = async (data: string): Promise<OfficeArtifact> => {
+        const digest = sha256(data)
+        const location = join(files.attempt(identity), 'registered', digest, '工作簿.xlsx')
+        await pinFile(location, Buffer.from(data))
+        return { ...identity, location, sha256: digest, versionId: digest, key: 'table', kind: 'file' }
+      }
+      const first = await register('B')
+      const next = await register('B,F')
+      const [openedFirst, openedNext] = await Promise.all([files.openWorkVersion(first), files.openWorkVersion(next)])
+      expect(basename(openedFirst)).not.toEqual(basename(openedNext))
+      expect(await readFile(openedFirst, 'utf8')).toBe('B')
+      expect(await readFile(openedNext, 'utf8')).toBe('B,F')
+      expect((await stat(openedFirst)).ino).not.toBe((await stat(first.location)).ino)
+      await writeFile(openedFirst, 'User notes')
+      const reopened = await files.openWorkVersion(first)
+      expect(basename(reopened)).not.toEqual(basename(openedFirst))
+      expect(await files.openWorkVersion(first)).toBe(reopened)
+      expect(await readFile(openedFirst, 'utf8')).toBe('User notes')
+      expect(await readFile(reopened, 'utf8')).toBe('B')
+      expect(await files.check(first)).toBe(true)
+      await writeFile(first.location, 'Changed source')
+      await expect(files.openWorkVersion(first)).rejects.toThrow('哈希不一致')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

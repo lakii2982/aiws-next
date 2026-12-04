@@ -45,10 +45,19 @@ jobs:
           node-version: 24.18.1
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Verify tag and committed bundle
         run: |
           version="$(node -p "require('./package.json').version")"
           test "$TAG" = "v$version"
+          if test -f components/core/engine/requirements.lock; then
+            python -m pip install -r components/core/engine/requirements.lock
+            export AIWS_NEXT_PYTHON="$(command -v python)"
+            export AIWS_OFFICE_TEST_LOCKED=1
+            pnpm test:components
+          fi
           pnpm typecheck
           pnpm test
           node --test scripts/release-index.test.mjs scripts/release-preflight.test.mjs
@@ -89,12 +98,21 @@ jobs:
           node-version: 24.18.1
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Pack immutable release assets
         run: |
           mkdir release-assets
           pnpm pack --pack-destination release-assets
           mv release-assets/*.tgz release-assets/aiws-next.tgz
           (cd release-assets && sha256sum aiws-next.tgz > SHA256SUMS)
+      - name: Open both components from the exact release archive
+        run: |
+          if test -f components/core/engine/requirements.lock; then
+            python -m pip install -r components/core/engine/requirements.lock
+            python scripts/verify-packed-components.py release-assets/aiws-next.tgz
+          fi
       - name: Create draft or verify immutable release assets
         env:
           GH_TOKEN: ${{ github.token }}

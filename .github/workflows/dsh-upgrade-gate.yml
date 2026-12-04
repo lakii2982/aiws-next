@@ -34,6 +34,10 @@ jobs:
           node-version: 24.18.1
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
+      - uses: actions/setup-python@v5
+        if: inputs.to
+        with:
+          python-version: '3.12'
       - name: Check the historical rehearsal against the published baseline
         if: github.event_name == 'pull_request'
         env:
@@ -44,6 +48,11 @@ jobs:
           test "$baseline" = "$FROM_COMMIT"
       - name: Upgrade through an isolated DSH profile
         run: |
+          if git cat-file -e "$TO_COMMIT:components/core/engine/requirements.lock" 2>/dev/null; then
+            git show "$TO_COMMIT:components/core/engine/requirements.lock" > "$RUNNER_TEMP/aiws-next-upgrade-requirements.lock"
+            python -m pip install -r "$RUNNER_TEMP/aiws-next-upgrade-requirements.lock"
+            export AIWS_NEXT_PYTHON="$(command -v python)"
+          fi
           node scripts/verify-dsh-upgrade.mjs \
             --from "$FROM_COMMIT" \
             --to "$TO_COMMIT"

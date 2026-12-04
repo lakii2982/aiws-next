@@ -3,10 +3,13 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { afterEach, describe, expect, it } from 'vitest'
+import { bundledCore } from '../../src/office/components.ts'
 import { CoreError, CoreMcpTransport, CoreOffice, sha256 } from '../../src/office/core.ts'
 import type { CoreTransport } from '../../src/office/core.ts'
 import type { OfficeTask, StepSpec } from '../../src/office/engine.ts'
+import { OfficeHost } from '../../src/office/host.ts'
 import { OfficeMaterials } from '../../src/office/materials.ts'
 
 const exec = promisify(execFile)
@@ -26,6 +29,9 @@ const alternative = { project_id: 'PRJ-0002', name: 'Other', path: 'fixtures/PRO
 const work = { jid, title: 'fixture work', projectId: project.project_id }
 const opened = { sessionId: 'session-1', requestId: 'pending-original-message-1', intent: 'fixture work', newTask: true }
 const state = { id: jid, projectId: project.project_id, revision: 1, intent: opened.intent }
+const checkpoints: OfficeTask = { ...state, phase: 'awaiting-authorization', requestId: opened.requestId, sessionId: opened.sessionId,
+  materials: [], materialHistory: [], steps: [], planHistory: [], receipts: [] }
+const officeGraph = (task: OfficeTask) => ({ jid, version: task.revision, events: [{ type: 'aiws-next-office-state-v1', state: task }] })
 
 class TestCore implements CoreTransport {
   bindings = new Map<string, string>()
@@ -33,13 +39,18 @@ class TestCore implements CoreTransport {
   writes = 0
   revision = 1
   graph: unknown = null
+  calls: { op: string; params: Record<string, unknown> }[] = []
+  mixed = false
+  recoveryMode: 'recovered' | 'no-pending' | 'unresolved' | 'unsupported' | 'lost' = 'recovered'
   loseBinding = false
   loseSave = false
+  loseGraph = false
   requireLease = false
   lease?: string
   claims = 0
 
   async call(op: string, params: Record<string, unknown>): Promise<unknown> {
+    this.calls.push({ op, params })
     const pid = this.requests.get(opened.requestId) ?? project.project_id
     const scope = pid === project.project_id ? project : alternative
     const brief = {
@@ -65,15 +76,31 @@ class TestCore implements CoreTransport {
           projects: selected ? [selected] : [project, alternative], session_binding: { state: 'unbound' } }
       }
       case 'list_projects': return { items: [project, alternative] }
-      case 'resolve_job': return { task: brief }
+      case 'resolve_job':
+        if (this.mixed) throw new CoreError('REMOTE_DRIFT', 'Job metadata and payload belong to different revisions')
+        return { task: brief }
       case 'resume_session':
         if (!this.bindings.has(String(params.session_id))) throw new CoreError('INVALID_DATA', 'Cannot read session')
+        if (this.mixed) throw new CoreError('REMOTE_DRIFT', 'Bound task payload differs from metadata revision')
         return brief
       case 'bind_session':
         this.bindings.set(String(params.session_id), jid)
         if (this.loseBinding) throw new CoreError('TIMEOUT', 'Binding receipt lost')
         return brief
-      case 'get_orchestration': return { job_id: jid, revision: this.revision, orchestration: this.graph }
+      case 'get_orchestration':
+        if (this.mixed) throw new CoreError('REMOTE_DRIFT', 'Remote scalar advanced without the matching payload')
+        return { job_id: jid, revision: this.revision, orchestration: this.graph }
+      case 'reconcile_job_payload': {
+        const bound = this.bindings.get(String(params.session_id))
+        if (!bound || (params.jid && params.jid !== bound) || (params.project_id && params.project_id !== pid)) {
+          throw new CoreError('INVALID_SCOPE', 'The session does not authorize this task and project')
+        }
+        if (this.recoveryMode === 'unsupported') throw new CoreError('UNSUPPORTED_CORE', 'Unknown tool')
+        if (this.recoveryMode === 'unresolved') return { recovered: [], unresolved: [jid] }
+        this.mixed = false
+        if (this.recoveryMode === 'lost') throw new CoreError('TIMEOUT', 'Repair receipt lost')
+        return { recovered: this.recoveryMode === 'no-pending' ? [] : [bound], unresolved: [] }
+      }
       case 'claim_job':
         if (this.lease) throw new CoreError('CLAIMED', 'Already owned')
         if (this.revision !== params.revision) throw new CoreError('CONFLICT', 'Wrong revision')
@@ -85,7 +112,7 @@ class TestCore implements CoreTransport {
         if (this.requireLease && (!this.lease || this.lease !== params.lease_token)) throw new CoreError('LEASE_REQUIRED', 'Claim required')
         if (this.revision !== params.revision) throw new CoreError('CONFLICT', 'Wrong revision')
         this.revision++
-        this.graph = params.plan
+        if (!this.loseGraph) this.graph = params.plan
         this.writes++
         if (this.loseSave) throw new CoreError('TIMEOUT', 'Write receipt lost')
         return { job_id: jid, revision: this.revision, orchestration: this.graph }
@@ -172,15 +199,128 @@ describe('Core office adapter', () => {
     expect(transport.writes).toBe(2)
     expect(proposals).toContainEqual(await core.load(jid))
   })
+
+  it.each(['recovered', 'no-pending'] as const)('reconciles one bound mixed row and verifies its full remote Office graph (%s)', async mode => {
+    const transport = new TestCore()
+    const core = new CoreOffice({ transport, workspace: await fixture() })
+    transport.bindings.set(opened.sessionId, jid)
+    transport.mixed = true
+    transport.revision = 4
+    transport.recoveryMode = mode
+    transport.graph = officeGraph(checkpoints)
+    await expect(core.session(opened.sessionId)).rejects.toMatchObject({ code: 'REMOTE_DRIFT' })
+    await expect(core.flowSession(opened.sessionId, true)).rejects.toMatchObject({ code: 'REMOTE_DRIFT' })
+    expect(transport.calls.some(entry => entry.op === 'reconcile_job_payload')).toBe(false)
+
+    await expect(core.reconcileBoundJob({ sessionId: opened.sessionId, jid, projectId: project.project_id }))
+      .resolves.toMatchObject({ ...work, revision: 4 })
+    expect(transport.calls.filter(entry => entry.op === 'reconcile_job_payload')).toEqual([{
+      op: 'reconcile_job_payload', params: { session_id: opened.sessionId, jid, project_id: project.project_id },
+    }])
+    expect(transport.calls.some(entry => entry.op === 'get_orchestration')).toBe(true)
+    expect(await core.load(jid)).toEqual(checkpoints)
+    expect(transport.writes).toBe(0)
+  })
+
+  it('blocks unbound, mismatched, unresolved and unsupported reconciliations', async () => {
+    const transport = new TestCore()
+    const core = new CoreOffice({ transport, workspace: await fixture() })
+    transport.mixed = true
+    await expect(core.reconcileBoundJob({ sessionId: opened.sessionId, jid })).rejects.toMatchObject({ code: 'INVALID_SCOPE' })
+    transport.bindings.set(opened.sessionId, jid)
+    await expect(core.reconcileBoundJob({ sessionId: opened.sessionId, jid, projectId: alternative.project_id }))
+      .rejects.toMatchObject({ code: 'INVALID_SCOPE' })
+    transport.recoveryMode = 'unresolved'
+    await expect(core.reconcileBoundJob({ sessionId: opened.sessionId, jid })).rejects.toMatchObject({ code: 'REMOTE_DRIFT' })
+    transport.recoveryMode = 'unsupported'
+    await expect(core.reconcileBoundJob({ sessionId: opened.sessionId, jid })).rejects.toMatchObject({ code: 'UNSUPPORTED_CORE' })
+    expect(transport.mixed).toBe(true)
+    expect(transport.calls.every(entry => entry.op === 'reconcile_job_payload')).toBe(true)
+  })
+
+  it.each(['recovered', 'lost'] as const)('rejects a scalar-only remote read after the reconciliation attempt (%s)', async mode => {
+    const transport = new TestCore()
+    const core = new CoreOffice({ transport, workspace: await fixture() })
+    transport.bindings.set(opened.sessionId, jid)
+    transport.mixed = true
+    transport.recoveryMode = mode
+    transport.revision = 4
+    await expect(core.reconcileBoundJob({ sessionId: opened.sessionId, jid })).rejects.toMatchObject({ code: 'WRITE_UNCONFIRMED' })
+    expect(transport.calls.filter(entry => entry.op === 'reconcile_job_payload')).toHaveLength(1)
+    expect(transport.calls.filter(entry => entry.op === 'get_orchestration')).toHaveLength(1)
+  })
+
+  it('confirms a lost reconciliation receipt only against the exact bound graph', async () => {
+    const transport = new TestCore()
+    const core = new CoreOffice({ transport, workspace: await fixture() })
+    transport.bindings.set(opened.sessionId, jid)
+    transport.mixed = true
+    transport.recoveryMode = 'lost'
+    transport.graph = officeGraph(checkpoints)
+    await expect(core.reconcileBoundJob({ sessionId: opened.sessionId })).rejects.toMatchObject({ code: 'WRITE_UNCONFIRMED' })
+    await expect(core.reconcileBoundJob({ sessionId: opened.sessionId, jid })).resolves.toMatchObject(work)
+    expect(await core.load(jid)).toEqual(checkpoints)
+  })
+
+  it('does not treat the advanced scalar alone as a successful lost write', async () => {
+    const transport = new TestCore()
+    const core = new CoreOffice<typeof state>({ transport, workspace: await fixture() })
+    transport.loseSave = true
+    transport.loseGraph = true
+    await expect(core.compareAndSwap(jid, null, state)).rejects.toMatchObject({ code: 'WRITE_UNCONFIRMED' })
+    expect(transport.writes).toBe(1)
+    expect(transport.calls.filter(entry => entry.op === 'get_orchestration')).toHaveLength(2)
+    expect(transport.calls.some(entry => entry.op === 'reconcile_job_payload')).toBe(false)
+  })
+
+  it.each([
+    ['请继续处理原任务。', {}, { session_id: opened.sessionId }],
+    ['请续办 JOB-0001，项目为 Fixture。', { jid }, { session_id: opened.sessionId, jid, project_id: project.project_id }],
+    ['查看 JOB-0001 的进度。', { jid }, undefined],
+    ['JOB-0001 的当前状态', { jid }, undefined],
+    ['JOB-0001', { jid }, undefined],
+    ['Do not continue JOB-0001.', { jid }, undefined],
+    ['在 Fixture 新建任务。', { project: project.name, newTask: true }, undefined],
+  ] as const)('keeps reconciliation within authorized work_open continuation (%s)', async (message, args, authorized) => {
+    const transport = new TestCore()
+    const core = new CoreOffice({ transport, workspace: await fixture() })
+    const track: string[] = []
+    const host = Object.assign(Object.create(OfficeHost.prototype), {
+      core, sessionWork: new Map(), track: (_agent: Agent, target: string) => track.push(target),
+      ledger: {
+        session: async () => ({ requests: {}, messages: [{ id: 'resume', text: message, attachments: [] }] }),
+        editSession: async () => undefined,
+      },
+    }) as OfficeHost
+    const tools = host.controllerTools({ id: opened.sessionId } as Agent)
+    const call = (name: string, input: unknown) => tools.find(tool => tool.name === name)!.execute(input, new AbortController().signal)
+    transport.bindings.set(opened.sessionId, jid)
+    transport.mixed = true
+    transport.graph = officeGraph(checkpoints)
+    await expect(call('work_status', { jid })).rejects.toMatchObject({ code: 'REMOTE_DRIFT' })
+    expect(transport.calls.some(entry => entry.op === 'reconcile_job_payload')).toBe(false)
+    if (authorized) {
+      await expect(call('work_open', args)).resolves.toMatchObject({ status: 'opened', jid, graph: { phase: 'awaiting-authorization' } })
+      expect(transport.calls.filter(entry => entry.op === 'reconcile_job_payload')).toEqual([{ op: 'reconcile_job_payload', params: authorized }])
+      expect(track).toEqual([jid])
+    } else {
+      await expect(call('work_open', args)).rejects.toMatchObject({ code: 'REMOTE_DRIFT' })
+      expect(transport.calls.some(entry => entry.op === 'reconcile_job_payload')).toBe(false)
+      expect(track).toEqual([])
+    }
+    expect(transport.writes).toBe(0)
+  })
 })
 
 const cli = process.env.AIWS_TEST_CORE_CLI
 const mcp = process.env.AIWS_TEST_CORE_MCP
-it.skipIf(!cli || !mcp)('uses the deployed Core MCP release in an isolated workspace', { timeout: 60_000 }, async () => {
+const lockedCore = process.env.AIWS_OFFICE_TEST_LOCKED === '1'
+it.skipIf(!lockedCore && (!cli || !mcp))('uses the selected Core MCP release in an isolated workspace', { timeout: 60_000 }, async () => {
   const root = await fixture()
   const workspace = join(root, 'Workspace')
-  await exec(cli!, ['--workspace', workspace, 'init'])
-  const transport = new CoreMcpTransport(mcp!, workspace, 20_000)
+  if (lockedCore) await exec(process.execPath, [bundledCore, '--workspace', workspace, 'init'])
+  else await exec(cli!, ['--workspace', workspace, 'init'])
+  const transport = new CoreMcpTransport(lockedCore ? bundledCore : mcp!, workspace, 20_000)
   const core = new CoreOffice({ workspace, transport })
   const task: OfficeTask = { ...state, phase: 'awaiting-authorization', requestId: opened.requestId, sessionId: opened.sessionId,
     materials: [], materialHistory: [], steps: [], planHistory: [], receipts: [] }

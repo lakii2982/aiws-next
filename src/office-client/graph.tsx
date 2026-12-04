@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { FlowAttempt, FlowStep, FlowTask } from './contract.ts'
-import { FileList, formatTime, protocolLabel, roleLabel, statusLabel, type OpenFile } from './presentation.tsx'
+import type { FlowAttempt, FlowRunConfiguration, FlowStep, FlowTask } from './contract.ts'
+import { CoverageDetails, FileList, formatTime, protocolLabel, roleLabel, statusLabel, type OpenFile } from './presentation.tsx'
 
 const CARD_WIDTH = 210
 const CARD_HEIGHT = 134
@@ -8,14 +8,20 @@ const COLUMN = 264
 const ROW = 151
 const GUTTER = 14
 
-type Edge = { from: string; to: string; kind: 'dependency' | 'revision' }
+type Edge = { from: string; to: string; kind: 'dependency' | 'checkpoint' | 'revision' }
 
 function layout(steps: FlowStep[]) {
   const byId = new Map(steps.map(step => [step.id, step]))
   const edges: Edge[] = []
   for (const step of steps) {
-    for (const dependency of new Set(step.dependencies)) {
+    const predecessors = new Set(step.dependencies)
+    for (const dependency of predecessors) {
       if (dependency !== step.retryOf && byId.has(dependency)) edges.push({ from: dependency, to: step.id, kind: 'dependency' })
+    }
+    for (const checkpoint of new Set(step.checkpointDependencies)) {
+      if (checkpoint !== step.retryOf && !predecessors.has(checkpoint) && byId.has(checkpoint)) {
+        edges.push({ from: checkpoint, to: step.id, kind: 'checkpoint' })
+      }
     }
     if (step.retryOf && byId.has(step.retryOf)) edges.push({ from: step.retryOf, to: step.id, kind: 'revision' })
   }
@@ -48,7 +54,7 @@ function layout(steps: FlowStep[]) {
 }
 
 function stateTone(state: string) {
-  if (state === 'running' || state === 'starting' || state === 'submitting' || state === 'claimed') return 'progress'
+  if (['running', 'accepted', 'starting', 'submitting', 'claimed'].includes(state)) return 'progress'
   if (state === 'succeeded' || state === 'completed' || state === 'done') return 'success'
   if (/blocked|fail|unknown|unconfirmed|unavailable|conflict/u.test(state)) return 'attention'
   return 'neutral'
@@ -65,36 +71,89 @@ function displayedState(step: FlowStep, phase: string) {
   return step.state
 }
 
+function configurationLabel(config: FlowRunConfiguration) {
+  const adapter = config.adapter === 'dsh' ? 'DSH 子代理' : config.adapter === 'bridge' ? '本地代理' : undefined
+  const agent = config.agentId !== adapter ? config.agentId : undefined
+  return [adapter, agent, [config.modelProvider, config.model].filter(Boolean).join('/'),
+    config.reasoningEffort && `推理强度 ${config.reasoningEffort}`].filter(Boolean).join(' · ')
+}
+
 function Attempt({ attempt, openFile }: { attempt: FlowAttempt; openFile: OpenFile }) {
   const review = attempt.review
   return <li>
     <strong>{statusLabel(attempt.state)}</strong>
     <span>尝试 <code>{attempt.id}</code>{attempt.runId && <> · 运行 <code>{attempt.runId}</code></>}</span>
     {attempt.agent && <span>实际代理 {attempt.agent}{attempt.protocol && ` · ${protocolLabel(attempt.protocol)}`}</span>}
+    {attempt.routeReason && <span>选用备选入口的原因 {attempt.routeReason}</span>}
+    {attempt.requested && <span>请求配置 {configurationLabel(attempt.requested) || '待核实'}</span>}
+    {attempt.actualConfig ? <>
+      <span>{attempt.actualConfig.verificationStage === 'before_prompt' ? '启动前确认的配置' : '实际配置'} {configurationLabel(attempt.actualConfig) || '待核实'}</span>
+      {attempt.actualConfig.evidence && <span>配置证据 <code>{attempt.actualConfig.evidence}</code>
+        {attempt.actualConfig.verifiedAt && <> · <time dateTime={attempt.actualConfig.verifiedAt}>{formatTime(attempt.actualConfig.verifiedAt)}</time></>}</span>}
+      {!attempt.actualConfig.model && <span>实际模型待核实</span>}
+      {!attempt.actualConfig.reasoningEffort && <span>实际推理强度待核实</span>}
+    </> : attempt.requested && attempt.runId && <span>实际配置待核实</span>}
+    {attempt.claimedAt && <span>认领于 <time dateTime={attempt.claimedAt}>{formatTime(attempt.claimedAt)}</time></span>}
+    {attempt.submittedAt && <span>开始提交于 <time dateTime={attempt.submittedAt}>{formatTime(attempt.submittedAt)}</time></span>}
+    {attempt.acceptedAt && <span>受理于 <time dateTime={attempt.acceptedAt}>{formatTime(attempt.acceptedAt)}</time></span>}
     {attempt.startedAt && <span>开始于 {formatTime(attempt.startedAt)}</span>}
+    {attempt.observedAt && <span>最近登记的运行回报 <time dateTime={attempt.observedAt}>{formatTime(attempt.observedAt)}</time></span>}
     {attempt.endedAt && <span>结束于 {formatTime(attempt.endedAt)}</span>}
     {attempt.cancelable !== undefined && !attempt.endedAt && <span>{attempt.cancelable ? '运行支持取消' : '运行暂不可取消'}</span>}
     {attempt.reason && <span>{attempt.reason}</span>}
     {attempt.summary && <span>{attempt.summary}</span>}
+    {attempt.sourceReadIssues?.length ? <details><summary>来源读取异常 · {attempt.sourceReadIssues.length}</summary>
+      <ul className="aiws-office-records">{attempt.sourceReadIssues.map((issue, index) => <li key={index}>
+        <strong>{issue.viewId} · 第 {issue.offset + 1} 条起 · {issue.code}</strong>
+        <span>{issue.message}</span>
+        <span><time dateTime={issue.at}>{formatTime(issue.at)}</time>
+          {issue.retryAfterMs !== undefined && ` · ${issue.retryAfterMs / 1000} 秒后重试`}
+          {issue.mismatches !== undefined && ` · ${issue.mismatches} 条状态不符`}</span>
+      </li>)}</ul>
+    </details> : null}
+    {!!attempt.troubleshooting?.length && <details><summary>排障与复算</summary>
+      <ol>{attempt.troubleshooting.map((issue, index) => <li key={index}>
+        <strong>{issue.error}</strong><p>处理　{issue.recovery}</p><p>结果影响　{issue.impact}</p>
+      </li>)}</ol>
+    </details>}
     {review && <div className="aiws-office-review">
       <strong>复核结论 · {statusLabel(review.verdict)}</strong>
       {review.version && <p>受检版本 <code>{review.version}</code></p>}
+      {!!review.coverage?.length && <details><summary>复核范围与出处</summary>
+        <ul>{review.coverage.map((item, index) => <li key={index}><strong>{item.scope}</strong>
+          {item.findings.map((finding, pos) => <p key={pos}>{finding.locator} · <code>{finding.versionId}</code></p>)}
+          {item.gaps?.map((gap, pos) => <p key={pos}>待核　{gap}</p>)}
+        </li>)}</ul>
+      </details>}
       {review.issues.length > 0 && <ul>{review.issues.map((issue, index) =>
         <li key={index}><strong>{issue.item}</strong>{issue.evidence && <p>依据 {issue.evidence}</p>}{issue.action && <p>处理 {issue.action}</p>}</li>,
       )}</ul>}
     </div>}
     {attempt.files.length > 0 && <details open><summary>产物</summary><FileList files={attempt.files} openFile={openFile} /></details>}
+    {attempt.checkpoints?.length ? <details open><summary>检查点 · {attempt.checkpoints.length}</summary>
+      <ol className="aiws-office-records">{attempt.checkpoints.map(point => <li key={point.id}>
+        <strong>{point.summary ?? '已登记检查点'}</strong>
+        {point.at && <span>登记于 <time dateTime={point.at}>{formatTime(point.at)}</time></span>}
+        <CoverageDetails {...point} />
+        {point.file && <FileList files={[point.file]} openFile={openFile} />}
+      </li>)}</ol>
+    </details> : null}
   </li>
 }
 
-function StepDetail({ step, task, openFile, onClose }: { step: FlowStep; task: FlowTask; openFile: OpenFile; onClose: () => void }) {
+function StepDetail({ step, task, priority, openFile, onClose }: {
+  step: FlowStep; task: FlowTask; priority: boolean; openFile: OpenFile; onClose: () => void
+}) {
   const name = (id: string) => task.steps.find(candidate => candidate.id === id)?.title ?? id
   return <aside className="aiws-office-detail" aria-label={`${step.title}详情`}>
-    <header className="aiws-office-toolbar"><div><h3>{step.title}</h3><p>{roleLabel(step.role)} · {statusLabel(displayedState(step, task.phase))}</p></div>
+    <header className="aiws-office-toolbar"><div><h3>{step.title}</h3>
+      <p>{roleLabel(step.role)} · {statusLabel(displayedState(step, task.phase))}{priority && ' · 当前优先'}</p></div>
       <button className="aiws-office-button" type="button" onClick={onClose}>关闭详情</button></header>
     <dl className="aiws-office-facts">
       <dt>计划代理</dt><dd>{step.plannedAgent}</dd>
+      {step.requested && <><dt>计划配置</dt><dd>{configurationLabel(step.requested) || '待核实'}</dd></>}
       <dt>前置步骤</dt><dd>{step.dependencies.map(name).join('、') || '无'}</dd>
+      {step.checkpointDependencies?.length ? <><dt>检查点依赖</dt><dd>{step.checkpointDependencies.map(name).join('、')}</dd></> : null}
       {step.retryOf && <><dt>返工自</dt><dd>{name(step.retryOf)}</dd></>}
       {step.supersededBy && <><dt>后续步骤</dt><dd>{name(step.supersededBy)}</dd></>}
       {step.reason && <><dt>等待或调整原因</dt><dd>{step.reason}</dd></>}
@@ -182,15 +241,17 @@ function GraphViewport({ width, height, children }: { width: number; height: num
   </div>
 }
 
-export function TaskGraph({ task, openFile }: { task: FlowTask; openFile: OpenFile }) {
+export function TaskGraph({ task, openFile, initialStep }: { task: FlowTask; openFile: OpenFile; initialStep?: string }) {
   const marker = useId()
-  const [selection, select] = useState<string>()
-  const [expanded, setExpanded] = useState(false)
+  const [selection, select] = useState(initialStep)
+  const [expanded, setExpanded] = useState(() => task.steps.some(step => step.id === initialStep && isArchived(step)))
   const { current, archived, edges, points, width, height, overpasses } = useMemo(() => {
     const current = task.steps.filter(step => !isArchived(step))
     return { current, archived: task.steps.filter(isArchived), ...layout(current) }
   }, [task.steps])
   const selected = task.steps.find(step => step.id === selection)
+  const preferred = task.workResults?.find(result => result.priority)
+  const priorityStep = preferred?.stepId ?? preferred?.current?.stepId
   function card(step: FlowStep) {
     const point = points.get(step.id)
     const actual = step.attempts.findLast(attempt => attempt.agent)
@@ -199,13 +260,14 @@ export function TaskGraph({ task, openFile }: { task: FlowTask; openFile: OpenFi
       data-tone={stateTone(state)}
       style={point && { left: point.x, top: point.y, width: CARD_WIDTH, height: CARD_HEIGHT }}
       onClick={() => select(step.id === selection ? undefined : step.id)}>
-      <span className="aiws-office-node-state">{statusLabel(state)}</span>
+      <span className="aiws-office-node-state">{statusLabel(state)}{step.id === priorityStep && ' · 当前优先'}</span>
       <strong title={step.title}>{step.title}</strong>
       <span title={step.plannedAgent}>计划 {step.plannedAgent}</span>
       {actual?.agent && <span title={actual.agent}>实际 {actual.agent}{actual.protocol && ` · ${protocolLabel(actual.protocol)}`}</span>}
     </button>
   }
-  const detail = selected && <StepDetail key={selected.id} step={selected} task={task} openFile={openFile} onClose={() => select(undefined)} />
+  const detail = selected && <StepDetail key={selected.id} step={selected} task={task} priority={selected.id === priorityStep}
+    openFile={openFile} onClose={() => select(undefined)} />
   return <>
     {current.length > 0 && <GraphViewport width={width} height={height}>
       <svg className="aiws-office-edges" width={width} height={height} aria-hidden="true">
@@ -230,7 +292,10 @@ export function TaskGraph({ task, openFile }: { task: FlowTask; openFile: OpenFi
       </svg>
       {current.map(card)}
     </GraphViewport>}
-    {edges.some(edge => edge.kind === 'revision') && <p className="aiws-office-muted">实线为前置关系，虚线为返工。</p>}
+    {edges.some(edge => edge.kind !== 'dependency') && <p className="aiws-office-muted">
+      实线为完成依赖。{edges.some(edge => edge.kind === 'checkpoint') && '点线为检查点依赖。'}
+      {edges.some(edge => edge.kind === 'revision') && '虚线为返工。'}
+    </p>}
     {selected && !isArchived(selected) && detail}
     {archived.length > 0 && <section className="aiws-office-archive">
       <button type="button" aria-expanded={expanded} onClick={() => {

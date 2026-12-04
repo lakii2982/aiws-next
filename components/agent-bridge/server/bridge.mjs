@@ -1,0 +1,854 @@
+#!/usr/bin/env node
+// agent-bridge — MCP server (stdio, newline-delimited JSON-RPC).
+//
+// Runs on the user's machine, not inside Claude's Linux sandbox: it is the only
+// component that can actually reach the locally installed agent CLIs. It hands
+// each delegated job to a detached runner process and reports progress from the
+// task store, so delegation is asynchronous and survives restarts.
+
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { AGENTS, AGENT_IDS, buildAcpLaunch, getAgent } from './adapters.mjs';
+import { AcpClient, availableExactConfigurations } from './lib/acp.mjs';
+import { availableCodexConfigurations, codexAppArgs, codexAppProtocol } from './lib/codex-app.mjs';
+import { childEnv, expandHome, hostPath, isGitRepo, which } from './lib/paths.mjs';
+import { primeProxy, proxyInfo } from './lib/proxy.mjs';
+import {
+  WORK_DIR,
+  ensureDirs,
+  listTasks,
+  newTaskId,
+  readTask,
+  readTextFile,
+  tailFile,
+  taskDir,
+  taskPaths,
+  updateTask,
+  writeJsonAtomic,
+} from './lib/store.mjs';
+import { aggregateUsage, quotaHints } from './lib/usage.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const RUNNER = path.join(HERE, 'runner.mjs');
+const VERSION = '0.6.0';
+const MAX_RESULT_CHARS = 12000;
+
+ensureDirs();
+// Resolve the outbound proxy before anything spawns a child.
+await primeProxy();
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+function log(message) {
+  process.stderr.write(`[agent-bridge] ${message}\n`);
+}
+
+function isAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function probeVersion(binPath) {
+  try {
+    const out = execFileSync(binPath, ['--version'], {
+      timeout: 8000,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: childEnv(),
+    });
+    const first = String(out).trim().split('\n').filter(Boolean)[0];
+    return first ? first.slice(0, 120) : null;
+  } catch {
+    return null;
+  }
+}
+
+function quoteArg(arg) {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function commandLine(binPath, args) {
+  return [binPath, ...args].map(quoteArg).join(' ');
+}
+
+/** Reconcile a stored task with the live process table. */
+function liveStatus(task) {
+  if (task.status !== 'running' && task.status !== 'starting') return task;
+  if (task.runnerPid && isAlive(task.runnerPid)) return task;
+  if (task.configuration && !task.runnerPid && Date.now() - Date.parse(task.createdAt) < 30000) return task;
+  // Runner vanished without writing a terminal state (host reboot, app kill).
+  const reconciled = {
+    ...task,
+    status: task.configuration ? 'failed' : 'interrupted',
+    error:
+      task.error ??
+      'the runner process is gone and left no final state (host restart or forced kill)',
+  };
+  try {
+    updateTask(task.id, {
+      status: reconciled.status,
+      error: reconciled.error,
+      finishedAt: new Date().toISOString(),
+    });
+  } catch {
+    // best effort
+  }
+  return reconciled;
+}
+
+function summarize(task) {
+  return {
+    task_id: task.id,
+    agent: task.agent,
+    title: task.title ?? null,
+    mode: task.mode ?? 'run',
+    protocol: task.protocol ?? null,
+    status: task.status,
+    exit_code: task.exitCode ?? null,
+    session_id: task.sessionId ?? null,
+    stop_reason: task.stopReason ?? null,
+    usage: task.usage ?? null,
+    cwd: task.cwd,
+    created_at: task.createdAt,
+    accepted_at: task.acceptedAt ?? null,
+    started_at: task.startedAt ?? null,
+    ...(task.executionConfiguration && { execution_configuration: task.executionConfiguration }),
+    ...(task.configurationChange && { configuration_change: task.configurationChange }),
+    finished_at: task.finishedAt ?? null,
+    duration_ms: task.durationMs ?? null,
+    error: task.error ?? null,
+    result_file: taskPaths(task.id).result,
+    log_files: {
+      stdout: taskPaths(task.id).stdout,
+      stderr: taskPaths(task.id).stderr,
+    },
+  };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ---------------------------------------------------------------------------
+// tool implementations
+// ---------------------------------------------------------------------------
+
+async function probeExactConfigurations(agentId, binPath) {
+  let client;
+  let cwd;
+  try {
+    cwd = fs.mkdtempSync(path.join(WORK_DIR, 'configuration-'));
+    cwd = fs.realpathSync(cwd);
+    if (agentId === 'codex') return await availableCodexConfigurations({ binPath, cwd, env: childEnv() });
+    client = new AcpClient({ binPath, args: buildAcpLaunch(AGENTS.kimi), cwd, env: childEnv() });
+    client.start();
+    await client.initialize(4000);
+    await client.openSession({ cwd, timeoutMs: 4000 });
+    return availableExactConfigurations(client.configOptions);
+  } catch {
+    return [];
+  } finally {
+    await client?.close();
+    if (cwd) fs.rmSync(cwd, { force: true, recursive: true });
+  }
+}
+
+async function toolListAgents(args = {}) {
+  const probe = args.probe === true;
+  // Recent-history quota hints (last 7 days) straight from the task store.
+  const hints = quotaHints({ days: 7 });
+  const agents = await Promise.all(AGENT_IDS.map(async (id) => {
+    const agent = AGENTS[id];
+    const binPath = which(agent.bin);
+    const hint = hints[id] ?? null;
+    const entry = {
+      agent: id,
+      label: agent.label,
+      available: Boolean(binPath),
+      binary: binPath,
+      protocol: agent.protocol ?? 'exec',
+      resume_supported: agent.resume,
+      permissions: agent.permissions,
+      strengths: agent.strengths,
+      quirks: agent.quirks,
+      docs: agent.docs,
+      quota_hint: {
+        window_days: 7,
+        tasks: hint?.tasks ?? 0,
+        succeeded: hint?.succeeded ?? 0,
+        failed: hint?.failed ?? 0,
+        failure_rate: hint?.failure_rate ?? null,
+        usage: hint?.usage ?? null,
+        hint: hint?.hint ?? null,
+      },
+    };
+    if (binPath && probe) {
+      entry.version = probeVersion(binPath);
+      entry.auth = agent.authHint();
+    }
+    if (binPath && ['kimi', 'codex'].includes(id) && process.env.AGENT_BRIDGE_PROTOCOL !== 'exec') {
+      const configurations = await probeExactConfigurations(id, binPath);
+      if (configurations.length) entry.exact_configuration = { version: 1, fail_closed: true, configurations };
+    }
+    return entry;
+  }));
+
+  return {
+    host: {
+      platform: process.platform,
+      node: process.version,
+      work_dir: WORK_DIR,
+      path_entries: hostPath().split(':').length,
+      proxy: (() => {
+        const info = proxyInfo();
+        return {
+          source: info.source,
+          url: info.url,
+          socks: info.socks ?? null,
+          detail: info.detail,
+          no_proxy: proxyInfo().env?.NO_PROXY ?? null,
+        };
+      })(),
+    },
+    agents,
+    availability: {
+      ready: agents.filter((a) => a.available).map((a) => a.agent),
+      missing: agents.filter((a) => !a.available).map((a) => a.agent),
+    },
+    note: probe
+      ? 'Version and auth probes ran. Auth heuristics only inspect local credential files/env; run a small task to confirm. quota_hint summarizes the last 7 days of task history (usage_report for the full breakdown).'
+      : 'Pass probe:true to also check --version and local auth files (slower). quota_hint summarizes the last 7 days of task history (usage_report for the full breakdown).',
+  };
+}
+
+function createTask({
+  agentId,
+  prompt,
+  cwd,
+  model,
+  title,
+  timeoutMs,
+  agentName,
+  extraArgs,
+  mode = 'run',
+  sessionId = null,
+  configuration = null,
+}) {
+  const agent = getAgent(agentId);
+  if (!prompt || !String(prompt).trim()) throw new Error('prompt must be a non-empty string');
+
+  const id = configuration ? `t_req_${configuration.request_id}` : newTaskId();
+  const paths = taskPaths(id);
+  const workCwd = cwd ? path.resolve(expandHome(String(cwd))) : path.join(WORK_DIR, id);
+  const timeout = Number.isFinite(Number(timeoutMs)) ? Math.max(0, Number(timeoutMs)) : 0;
+  const requestDigest = configuration && createHash('sha256').update(JSON.stringify({
+    agentId, configuration, cwd: workCwd, prompt: String(prompt), timeout,
+  })).digest('hex');
+  const repeat = () => {
+    if (!fs.lstatSync(paths.dir).isDirectory()) throw new Error('strict request reservation is not a task directory');
+    const previous = readTask(id);
+    if (!previous) return { status: 'pending', request_id: configuration.request_id };
+    if (previous.requestDigest !== requestDigest) throw new Error('request_id already reserved for a different delegation');
+    return summarize(liveStatus(previous));
+  };
+  if (configuration && fs.existsSync(paths.dir)) return repeat();
+  if (configuration && process.env.AGENT_BRIDGE_PROTOCOL === 'exec') {
+    return { status: 'not_started', code: 'configuration_rejected', request_id: configuration.request_id };
+  }
+
+  const binPath = which(agent.bin);
+  if (!binPath) {
+    throw new Error(
+      `"${agent.bin}" was not found on PATH. Install it, or make sure its directory is on the login shell PATH ` +
+        `(checked ${hostPath().split(':').length} directories). Use list_agents to inspect discovery.`,
+    );
+  }
+
+  if (cwd) {
+    let stat;
+    try {
+      stat = fs.statSync(workCwd);
+    } catch {
+      throw new Error(`cwd does not exist: ${workCwd}`);
+    }
+    if (!stat.isDirectory()) throw new Error(`cwd is not a directory: ${workCwd}`);
+  } else {
+    fs.mkdirSync(workCwd, { recursive: true, mode: 0o700 });
+  }
+
+  // ACP is the default wire for agents that speak it; AGENT_BRIDGE_PROTOCOL=exec
+  // forces the one-shot headless path (escape hatch for ACP regressions).
+  const protocol =
+    configuration && agentId === 'codex' ? codexAppProtocol
+      : process.env.AGENT_BRIDGE_PROTOCOL === 'exec' ? 'exec' : agent.protocol ?? 'exec';
+
+  const ctx = {
+    prompt: String(prompt),
+    model: model || null,
+    cwd: workCwd,
+    resultFile: paths.result,
+    extraArgs: Array.isArray(extraArgs) ? extraArgs.map(String) : [],
+    agentName: agentName || null,
+    inGitRepo: isGitRepo(workCwd),
+    sessionId,
+  };
+
+  let built;
+  if (mode === 'resume') {
+    if (!agent.resume) throw new Error(`${agent.label} cannot resume a session. ${agent.quirks}`);
+    if (!sessionId) throw new Error('resume requires a session id from a previous task');
+    built = agent.buildResume(ctx);
+  } else if (configuration) {
+    built = { args: [] };
+  } else {
+    built = agent.buildRun(ctx);
+  }
+  // ACP agents also keep their exec args in task.json: the runner falls back
+  // to them when the ACP handshake fails. acpArgs is the ACP server launch line.
+  const acpArgs =
+    protocol === 'acp' && agent.acp
+      ? buildAcpLaunch(agent, { agentName: ctx.agentName, extraArgs: ctx.extraArgs })
+      : null;
+
+  const task = {
+    id,
+    agent: agentId,
+    title: title ? String(title).slice(0, 200) : null,
+    prompt: ctx.prompt,
+    mode,
+    protocol,
+    cwd: workCwd,
+    model: ctx.model,
+    binPath,
+    args: built.args,
+    acpArgs,
+    envExtra: built.env ?? {},
+    command: commandLine(binPath, protocol === codexAppProtocol ? codexAppArgs : acpArgs ?? built.args),
+    timeoutMs: timeout,
+    ...(configuration && { configuration, requestDigest, acceptedAt: new Date().toISOString() }),
+    resultFile: paths.result,
+    sessionId: mode === 'resume' ? sessionId : null,
+    status: 'starting',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (configuration) {
+    try { fs.mkdirSync(paths.dir, { mode: 0o700 }); }
+    catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      return repeat();
+    }
+  } else {
+    fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
+  }
+  writeJsonAtomic(paths.task, task, Boolean(configuration));
+
+  const runner = spawn(process.execPath, [RUNNER, paths.dir], {
+    cwd: paths.dir,
+    detached: true,
+    stdio: 'ignore',
+    env: childEnv(),
+  });
+  runner.once('error', () => {
+    updateTask(id, { status: 'failed', error: 'could not start the delegated runner', finishedAt: new Date().toISOString() });
+  });
+  runner.unref();
+
+  if (configuration) return { ...summarize(task), runner_pid: runner.pid ?? null };
+  const updated = updateTask(id, { runnerPid: runner.pid ?? null, status: 'running' });
+
+  log(`delegated ${id} -> ${agentId} (pid ${runner.pid}, cwd ${workCwd})`);
+
+  return {
+    task_id: id,
+    agent: agentId,
+    status: 'running',
+    cwd: workCwd,
+    mode,
+    session_id: task.sessionId,
+    command: task.command,
+    poll: `task_status {task_id:"${id}"} then task_result {task_id:"${id}"}`,
+    runner_pid: updated?.runnerPid ?? runner.pid ?? null,
+  };
+}
+
+function toolDelegate(args = {}) {
+  let configuration = null;
+  if (args.configuration !== undefined) {
+    const requested = args.configuration;
+    const text = value => typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 200;
+    const allowed = ['version', 'policy', 'request_id', 'provider', 'model', 'reasoning_effort'];
+    if (!requested || typeof requested !== 'object' || !/^[a-f0-9]{64}$/.test(requested.request_id ?? '')) {
+      throw new Error('strict configuration requires a valid request_id');
+    }
+    if (requested.version !== 1 || requested.policy !== 'require' || !['kimi', 'codex'].includes(args.agent)
+      || !text(requested.provider) || !text(requested.model) || !text(requested.reasoning_effort)
+      || /astra/i.test(requested.model) || Object.keys(requested).some(key => !allowed.includes(key))
+      || args.model != null || args.agent_name != null || args.extra_args?.length) {
+      return { status: 'not_started', code: 'configuration_rejected', request_id: requested.request_id };
+    }
+    const { version, policy, request_id, provider, model, reasoning_effort } = requested;
+    configuration = { version, policy, request_id, provider, model, reasoning_effort };
+  }
+  return createTask({
+    agentId: args.agent,
+    prompt: args.prompt,
+    cwd: args.cwd,
+    model: args.model,
+    title: args.title,
+    timeoutMs: args.timeout_ms,
+    agentName: args.agent_name,
+    extraArgs: args.extra_args,
+    mode: 'run',
+    configuration,
+  });
+}
+
+function toolResume(args = {}) {
+  const parent = readTask(args.task_id);
+  if (!parent) throw new Error(`no such task: ${args.task_id}`);
+  const live = liveStatus(parent);
+  if (live.configuration) throw new Error('strict tasks require a new explicit delegate_task configuration for follow-up work');
+  // Check capability before session id: "this agent cannot resume at all" is a
+  // more useful answer than "this particular task has no session id".
+  if (!AGENTS[live.agent]?.resume) {
+    throw new Error(`${live.agent} cannot resume sessions. ${AGENTS[live.agent]?.quirks ?? ''}`);
+  }
+  if (!live.sessionId) {
+    throw new Error(
+      `task ${args.task_id} has no captured session id, so it cannot be continued. ` +
+        'Use delegate_task with full context instead.',
+    );
+  }
+  return createTask({
+    agentId: live.agent,
+    prompt: args.prompt,
+    cwd: live.cwd,
+    model: args.model ?? live.model,
+    title: args.title ?? `${live.title ?? live.id} (follow-up)`,
+    timeoutMs: args.timeout_ms,
+    extraArgs: args.extra_args,
+    mode: 'resume',
+    sessionId: live.sessionId,
+  });
+}
+
+function toolStatus(args = {}) {
+  if (args.task_id) {
+    const task = readTask(args.task_id);
+    if (!task) throw new Error(`no such task: ${args.task_id}`);
+    const live = liveStatus(task);
+    const extra = {
+      result_preview: null,
+      stderr_tail: live.stderrTail ?? null,
+    };
+    if (live.status !== 'running' && live.status !== 'starting') {
+      const result = readTextFile(taskPaths(live.id).result, { maxBytes: 2000 });
+      if (result) extra.result_preview = result.slice(0, 800);
+    }
+    return { ...summarize(live), ...extra };
+  }
+  const tasks = listTasks({ limit: 20 }).map((task) => summarize(liveStatus(task)));
+  return {
+    count: tasks.length,
+    tasks,
+    note: tasks.length ? undefined : 'No delegated tasks yet.',
+  };
+}
+
+async function toolResult(args = {}) {
+  if (!args.task_id) throw new Error('task_id is required');
+  const waitMs = Math.min(Math.max(Number(args.wait_ms) || 0, 0), 120000);
+  const deadline = Date.now() + waitMs;
+
+  let task = readTask(args.task_id);
+  if (!task) throw new Error(`no such task: ${args.task_id}`);
+  task = liveStatus(task);
+
+  while (
+    waitMs > 0 &&
+    (task.status === 'running' || task.status === 'starting') &&
+    Date.now() < deadline
+  ) {
+    await sleep(Math.min(1000, Math.max(250, deadline - Date.now())));
+    task = liveStatus(readTask(args.task_id));
+  }
+
+  const running = task.status === 'running' || task.status === 'starting';
+  const paths = taskPaths(task.id);
+  let text = '';
+  if (!running) {
+    text = readTextFile(paths.result, { maxBytes: 4_000_000 });
+    if (!text) text = tailFile(paths.stdout, { maxBytes: 20000 });
+  } else {
+    text = tailFile(paths.stdout, { maxBytes: 4000, maxLines: 30 });
+  }
+
+  const full = args.full === true;
+  const truncated = !full && text.length > MAX_RESULT_CHARS;
+  const body = truncated ? text.slice(-MAX_RESULT_CHARS) : text;
+
+  return {
+    ...summarize(task),
+    still_running: running,
+    result: body,
+    truncated,
+    result_chars: text.length,
+    hint: running
+      ? 'Still running. Call task_result again (wait_ms up to 120000) or task_log for live output.'
+      : truncated
+        ? `Showing the last ${MAX_RESULT_CHARS} characters. Read ${paths.result} for the full text, or pass full:true.`
+        : undefined,
+  };
+}
+
+function toolLog(args = {}) {
+  if (!args.task_id) throw new Error('task_id is required');
+  const task = liveStatus(readTask(args.task_id));
+  if (!task) throw new Error(`no such task: ${args.task_id}`);
+  const paths = taskPaths(task.id);
+  const lines = Math.min(Math.max(Number(args.tail_lines) || 80, 1), 2000);
+  const stream = args.stream === 'stderr' ? 'stderr' : 'stdout';
+  const file = stream === 'stderr' ? paths.stderr : paths.stdout;
+  return {
+    task_id: task.id,
+    status: task.status,
+    stream,
+    file,
+    text: tailFile(file, { maxBytes: 200000, maxLines: lines }),
+  };
+}
+
+function toolCancel(args = {}) {
+  if (!args.task_id) throw new Error('task_id is required');
+  const task = readTask(args.task_id);
+  if (!task) throw new Error(`no such task: ${args.task_id}`);
+  if (task.status !== 'running' && task.status !== 'starting') {
+    return { task_id: task.id, status: task.status, canceled: false, note: 'task already finished' };
+  }
+
+  let signaled = false;
+  if (task.runnerPid) {
+    try {
+      process.kill(-task.runnerPid, 'SIGTERM');
+      signaled = true;
+    } catch {
+      try {
+        process.kill(task.runnerPid, 'SIGTERM');
+        signaled = true;
+      } catch {
+        signaled = false;
+      }
+    }
+  }
+
+  updateTask(task.id, {
+    canceledAt: new Date().toISOString(),
+    ...(signaled && task.configuration ? {} : { status: signaled ? 'running' : 'canceled' }),
+    error: signaled ? 'cancel requested; awaiting runner shutdown' : 'runner was already gone',
+  });
+
+  return {
+    task_id: task.id,
+    status: signaled ? 'canceling' : 'canceled',
+    signaled,
+    note: signaled
+      ? 'SIGTERM sent to the runner process group. Re-check with task_status in a moment.'
+      : 'No live runner process; task marked canceled.',
+  };
+}
+
+function toolUsageReport(args = {}) {
+  // Number(...) || 7 also maps 0/NaN to the default; then clamp to sane bounds.
+  const days = Math.min(730, Math.max(1, Math.round(Number(args.days) || 7)));
+  const granularity = args.granularity === 'week' ? 'week' : 'day';
+  let agent = null;
+  if (args.agent) {
+    if (!AGENT_IDS.includes(args.agent)) {
+      throw new Error(`unknown agent "${args.agent}". Available: ${AGENT_IDS.join(', ')}.`);
+    }
+    agent = args.agent;
+  }
+  return aggregateUsage({ days, granularity, agent });
+}
+
+// ---------------------------------------------------------------------------
+// MCP plumbing
+// ---------------------------------------------------------------------------
+
+const TOOLS = [
+  {
+    name: 'list_agents',
+    description:
+      'List the local agent CLIs available for delegation (codex, kimi, opencode, antigravity, dsh) with binary discovery, wire protocol (ACP or exec), resume support, permission flags and guidance. Pass probe:true to also run --version and inspect local credential files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        probe: {
+          type: 'boolean',
+          description: 'Also probe versions and local auth state (slower, one subprocess per agent).',
+        },
+      },
+    },
+  },
+  {
+    name: 'delegate_task',
+    description:
+      'Delegate an independent job to a local agent CLI and return immediately with a task id. Runs detached on the user\'s machine in full-autonomy mode; the agent may edit files in `cwd`. Poll with task_status/task_result. Use for work that is self-contained and would otherwise block the main thread.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', enum: AGENT_IDS, description: 'Which CLI to delegate to.' },
+        prompt: {
+          type: 'string',
+          description:
+            'The full task. These CLIs take no conversation history from this chat, so include all context, the goal, constraints and the expected output.',
+        },
+        cwd: {
+          type: 'string',
+          description:
+            'Absolute path the agent works in (it can read/write files there). Defaults to a per-task scratch dir under the work root.',
+        },
+        model: { type: 'string', description: 'Optional model override for this run.' },
+        configuration: {
+          type: 'object', additionalProperties: false,
+          description: 'Require an exact model and reasoning level (Kimi ACP or Codex app server), with idempotent request identity.',
+          required: ['version', 'policy', 'request_id', 'provider', 'model', 'reasoning_effort'],
+          properties: {
+            version: { const: 1 }, policy: { const: 'require' }, request_id: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+            provider: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' },
+          },
+        },
+        title: { type: 'string', description: 'Short label for listings.' },
+        agent_name: {
+          type: 'string',
+          description: 'Named agent where supported: Antigravity (--agent, ACP and exec); OpenCode exec fallback only.',
+        },
+        timeout_ms: {
+          type: 'number',
+          description: 'Kill the run after this many ms. 0 or omitted means no limit.',
+        },
+        extra_args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Extra CLI flags appended verbatim (escape hatch; prefer the typed options).',
+        },
+      },
+      required: ['agent', 'prompt'],
+    },
+  },
+  {
+    name: 'task_status',
+    description:
+      'Get the status of one delegated task, or list the 20 most recent tasks when task_id is omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: { task_id: { type: 'string' } },
+    },
+  },
+  {
+    name: 'task_result',
+    description:
+      'Fetch a task\'s final answer. Waits up to wait_ms for a running task before returning. Long results are truncated to the last 12000 chars unless full:true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+        wait_ms: {
+          type: 'number',
+          description: 'Block up to this many ms for completion (max 120000). 0 returns immediately.',
+        },
+        full: { type: 'boolean', description: 'Return the entire result instead of the tail.' },
+      },
+      required: ['task_id'],
+    },
+  },
+  {
+    name: 'task_log',
+    description: 'Tail the live stdout or stderr log of a task (progress, tool calls, errors).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+        stream: { type: 'string', enum: ['stdout', 'stderr'], description: 'Defaults to stdout.' },
+        tail_lines: { type: 'number', description: 'Number of trailing lines (default 80).' },
+      },
+      required: ['task_id'],
+    },
+  },
+  {
+    name: 'resume_task',
+    description:
+      'Continue a finished task in the same agent session with a follow-up prompt. Creates a NEW task id linked to the same CLI session. Supported by every bundled agent (codex, kimi, opencode, antigravity, dsh); ACP agents resume over session/load.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'The task whose session should be continued.' },
+        prompt: { type: 'string', description: 'The follow-up instruction.' },
+        model: { type: 'string' },
+        title: { type: 'string' },
+        timeout_ms: { type: 'number' },
+        extra_args: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['task_id', 'prompt'],
+    },
+  },
+  {
+    name: 'cancel_task',
+    description: 'Cancel a running task by signalling its runner process group.',
+    inputSchema: {
+      type: 'object',
+      properties: { task_id: { type: 'string' } },
+      required: ['task_id'],
+    },
+  },
+  {
+    name: 'usage_report',
+    description:
+      'Aggregate delegated-task history by agent and day/week: task counts, success/failure, duration, and token usage leniently normalized across vendors (input/output/total; per-vendor shapes like codex turn.completed or ACP usage_update all map onto the same fields). Defaults to the last 7 days; adjust with days/granularity/agent. The same data backs the quota_hint on each list_agents entry.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: {
+          type: 'number',
+          description: 'Look back this many days (default 7, max 730).',
+        },
+        granularity: {
+          type: 'string',
+          enum: ['day', 'week'],
+          description: 'Bucket size (default day; weeks are ISO weeks).',
+        },
+        agent: {
+          type: 'string',
+          enum: AGENT_IDS,
+          description: 'Only include this agent.',
+        },
+      },
+    },
+  },
+];
+
+const HANDLERS = {
+  list_agents: toolListAgents,
+  delegate_task: toolDelegate,
+  task_status: toolStatus,
+  task_result: toolResult,
+  task_log: toolLog,
+  resume_task: toolResume,
+  cancel_task: toolCancel,
+  usage_report: toolUsageReport,
+};
+
+function send(message) {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+function reply(id, result) {
+  send({ jsonrpc: '2.0', id, result });
+}
+
+function replyError(id, code, message) {
+  send({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+async function callTool(name, args) {
+  const handler = HANDLERS[name];
+  if (!handler) throw new Error(`unknown tool: ${name}`);
+  const payload = await handler(args ?? {});
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+async function handle(message) {
+  const { id, method, params } = message;
+  const isNotification = id === undefined || id === null;
+
+  try {
+    switch (method) {
+      case 'initialize':
+        return reply(id, {
+          protocolVersion: params?.protocolVersion ?? '2024-11-05',
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'agent-bridge', version: VERSION },
+          instructions:
+            'Delegates work to local agent CLIs installed on this machine. Use list_agents first to see what is available. ' +
+            'delegate_task returns immediately with a task id; poll task_result (wait_ms) rather than re-delegating. ' +
+            'Every run is unattended and full-autonomy: agents can write files in the cwd you give them. ' +
+            'usage_report aggregates task history per agent (tasks, success rate, duration, tokens) — check it before spreading a batch across vendors.',
+        });
+
+      case 'notifications/initialized':
+      case 'initialized':
+        return undefined;
+
+      case 'ping':
+        return reply(id, {});
+
+      case 'tools/list':
+        return reply(id, { tools: TOOLS });
+
+      case 'tools/call': {
+        const name = params?.name;
+        if (!HANDLERS[name]) {
+          return replyError(id, -32602, `unknown tool: ${name}`);
+        }
+        try {
+          const result = await callTool(name, params?.arguments);
+          return reply(id, result);
+        } catch (error) {
+          // Tool-level failures are reported in-band so the model can react.
+          return reply(id, {
+            content: [{ type: 'text', text: `Error: ${error.message}` }],
+            isError: true,
+          });
+        }
+      }
+
+      default:
+        if (isNotification) return undefined;
+        return replyError(id, -32601, `method not found: ${method}`);
+    }
+  } catch (error) {
+    if (!isNotification) replyError(id, -32603, error.message);
+    return undefined;
+  }
+}
+
+let buffer = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    if (!line) continue;
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch (error) {
+      replyError(null, -32700, `parse error: ${error.message}`);
+      continue;
+    }
+    handle(message).catch((error) => log(`handler failed: ${error.stack ?? error.message}`));
+  }
+});
+
+process.stdin.on('end', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
+process.on('SIGINT', () => process.exit(0));
+
+log(`ready (v${VERSION}) work=${WORK_DIR} tools=${TOOLS.length}`);

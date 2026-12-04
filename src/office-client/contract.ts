@@ -19,7 +19,40 @@ export interface FlowTask {
   planHistory: { revision: number; reason?: string; stepIds: string[] }[]
   materials: FlowMaterial[]
   steps: FlowStep[]
+  workResults?: FlowWorkResult[]
   deliveries: { id: string; grade: 'draft' | 'formal'; state: string; at?: string; files: FlowFile[]; review?: string; pending?: string[]; reason?: string; conversationId?: string }[]
+}
+
+export interface FlowWorkResult {
+  key: string
+  title: string
+  priority?: boolean
+  stepId?: string
+  focus?: string
+  pending?: string[]
+  current?: FlowWorkVersion
+  history?: FlowWorkVersion[]
+}
+
+export interface FlowEvidence {
+  covered: string[]
+  evidence: string[]
+  pending: string[]
+}
+
+export interface FlowWorkVersion extends FlowEvidence {
+  id: string
+  file: FlowFile
+  at?: string
+  reason?: string
+  stepId?: string
+}
+
+export interface FlowCheckpoint extends FlowEvidence {
+  id: string
+  at?: string
+  summary?: string
+  file?: FlowFile
 }
 
 export interface FlowMaterial {
@@ -47,7 +80,9 @@ export interface FlowStep {
   role: string
   state: string
   plannedAgent: string
+  requested?: FlowRunConfiguration
   dependencies: string[]
+  checkpointDependencies?: string[]
   inputs: { name: string; version?: string; state?: string }[]
   attempts: FlowAttempt[]
   retryOf?: string
@@ -58,24 +93,53 @@ export interface FlowStep {
 }
 
 export interface FlowAttempt {
+  routeReason?: string
   id: string
   state: string
   runId?: string
   agent?: string
   protocol?: string
+  requested?: FlowRunConfiguration
+  actualConfig?: FlowRunConfiguration
+  claimedAt?: string
+  submittedAt?: string
+  acceptedAt?: string
   startedAt?: string
+  observedAt?: string
+  sourceReadIssues?: { sourceId: string; viewId: string; offset: number; at: string; code: string; message: string; mismatches?: number; retryAfterMs?: number }[]
   endedAt?: string
   cancelable?: boolean
   reason?: string
   summary?: string
+  troubleshooting?: { error: string; recovery: string; impact: string }[]
   files: FlowFile[]
-  review?: { verdict: string; version?: string; issues: { item: string; evidence?: string; action?: string }[] }
+  checkpoints?: FlowCheckpoint[]
+  review?: {
+    verdict: string
+    version?: string
+    issues: { item: string; evidence?: string; action?: string }[]
+    coverage?: { scope: string; findings: { versionId: string; locator: string }[]; gaps?: string[] }[]
+  }
+}
+
+export interface FlowRunConfiguration {
+  adapter?: 'dsh' | 'bridge'
+  agentId?: string
+  modelProvider?: string
+  model?: string
+  reasoningEffort?: string
+  evidence?: string
+  verifiedAt?: string
+  verificationStage?: 'before_prompt'
 }
 
 export interface OfficeAgent {
   id: string
   name: string
   capabilities: string[]
+  executionConfigurations?: { provider: string; model: string; reasoningEffort: string }[]
+  checkpoints?: 1
+  fileCapabilities?: { capability: string; evidenceId: string }[]
   enabled: boolean
   available: boolean
   protocol?: string

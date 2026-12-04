@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import type { ConnectionHandle, ConnectionState, ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LocalAgents } from '../../src/office-client/agents.tsx'
-import type { FlowStep, OfficeAgent, TaskSnapshot } from '../../src/office-client/contract.ts'
+import type { FlowStep, FlowWorkVersion, OfficeAgent, TaskSnapshot } from '../../src/office-client/contract.ts'
 import { OfficePlanCard } from '../../src/office-client/plan-card.tsx'
 import type { OfficeConnection } from '../../src/office-client/rpc.ts'
 import { TaskFlow } from '../../src/office-client/task-flow.tsx'
@@ -122,6 +122,116 @@ describe('desktop task graph', () => {
     expect(call.mock.calls.map(([channel, method, args]) => [channel, method, args])).toEqual([
       ['/api', 'aiwsOffice/snapshot', { args: { sessionId: 'north' } }],
       ['/api', 'aiwsOffice/snapshot', { args: { sessionId: 'north', fresh: true } }],
+    ])
+  })
+
+  it('defaults to published work and traces a priority item to its run without opening a checkpoint candidate', async () => {
+    const version: FlowWorkVersion = {
+      id: 'work-v1', file: { id: 'artifact-v1', name: '缺价.xlsx', version: 'artifact-v1', path: '/isolated/缺价.xlsx' },
+      covered: ['第一批在售记录'], evidence: ['在售视图 R02 · SKU B'], pending: ['第二批待查'], stepId: 'work',
+    }
+    const work: FlowStep = { ...step('work', '制作缺价清单'), state: 'running',
+      requested: { adapter: 'dsh', modelProvider: 'local', model: 'planned', reasoningEffort: 'medium' },
+      attempts: [{ id: 'attempt-work', runId: 'run-work', state: 'running', agent: 'DSH', files: [],
+        requested: { adapter: 'dsh', modelProvider: 'local', model: 'requested-model', reasoningEffort: 'high' },
+        actualConfig: { modelProvider: 'local', model: 'verified-model', reasoningEffort: 'medium', evidence: 'request header 7' },
+        checkpoints: [{ id: 'checkpoint-1', summary: '第一批检查点', covered: ['首批'], evidence: ['在售 R02'], pending: ['附件未读'] }],
+      }],
+    }
+    const slow: FlowStep = { ...step('slow', '读取其余附件'), state: 'accepted',
+      attempts: [{ id: 'attempt-slow', state: 'accepted', runId: 'received-run', files: [] }],
+    }
+    const preview: FlowStep = { ...step('preview', '排版缺价清单'), checkpointDependencies: [work.id] }
+    const office = snapshot('north', '北楼', [work, slow, preview])
+    if (office.state !== 'bound') throw new Error('invalid fixture')
+    office.task.phase = 'active'
+    office.task.workResults = [{ key: 'prices', title: '缺价清单', priority: true, stepId: work.id, current: version },
+      { key: 'full-report', title: '完整报告', pending: ['附件正文待查'] }]
+    office.task.deliveries = [{ id: 'prepared-receipt', grade: 'formal', state: 'pending', files: [] }]
+    const call = vi.fn<ConnectionHandle['rpc']['call']>().mockResolvedValueOnce(result(office)).mockResolvedValueOnce(result(true))
+    await act(async () => { root.render(<TaskFlow connection={desktop(call).connection} sessionId="north" />) })
+    const resultPanel = element.querySelector('.aiws-office-work-results')!
+    expect(element.querySelector('[aria-pressed="true"]')?.textContent).toBe('工作成果')
+    expect(element.querySelector('.aiws-office-graph')).toBeNull()
+    expect(element.textContent).toContain('实际运行 1 次')
+    expect(element.textContent).toContain('已受理待执行 1 次')
+    expect(resultPanel.textContent).toContain('当前优先')
+    expect(resultPanel.textContent).toContain('当前工作版本')
+    expect(resultPanel.textContent).toContain('第一批在售记录')
+    expect(resultPanel.textContent).toContain('在售视图 R02 · SKU B')
+    expect(resultPanel.textContent).toContain('第二批待查')
+    expect(resultPanel.textContent).toContain('附件正文待查')
+    expect(element.textContent).toContain('正式版 · 待呈现')
+    expect(element.textContent).not.toContain('已交付')
+    expect(call).toHaveBeenCalledTimes(1)
+    await click('打开文件 缺价.xlsx')
+    expect(call.mock.calls[1]!.slice(0, 3)).toEqual(['/api', 'aiwsOffice/openFile', { args: { sessionId: 'north', id: 'artifact-v1' } }])
+    await click('查看制作步骤')
+    expect(document.activeElement?.textContent).toBe('流程图')
+    expect(element.querySelector('.aiws-office-node')?.textContent).toContain('当前优先')
+    expect(element.querySelectorAll('path[data-kind="checkpoint"]')).toHaveLength(1)
+    const detail = element.querySelector('aside[aria-label="制作缺价清单详情"]')!
+    expect(detail.textContent).toContain('run-work')
+    expect(detail.textContent).toContain('请求配置 DSH 子代理 · local/requested-model · 推理强度 high')
+    expect(detail.textContent).toContain('实际配置 local/verified-model · 推理强度 medium')
+    expect(detail.textContent).toContain('request header 7')
+    expect(detail.textContent).toContain('第一批检查点')
+    expect(detail.textContent).toContain('附件未读')
+    expect(detail.querySelector('[aria-label^="打开文件"]')).toBeNull()
+    expect(call).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows a Codex reroute with the timestamp of its original configuration in the step details', async () => {
+    const failure = 'Codex 报告本次运行发生模型改道（old-model → new-model）。'
+    const failed: FlowStep = { ...step('rerouted', '生成文本'), state: 'failed', reason: failure,
+      attempts: [{ id: 'attempt', state: 'failed', runId: 'original-run', files: [], reason: failure,
+        actualConfig: { modelProvider: 'openai', model: 'old-model', reasoningEffort: 'low', evidence: 'receipt-1',
+          verifiedAt: '2026-01-01T01:00:30Z', verificationStage: 'before_prompt' },
+      }],
+    }
+    const call = vi.fn<ConnectionHandle['rpc']['call']>().mockResolvedValue(result(snapshot('north', '北楼', [failed])))
+    await act(async () => { root.render(<TaskFlow connection={desktop(call).connection} sessionId="north" />) })
+    await click('生成文本')
+    const detail = element.querySelector('aside[aria-label="生成文本详情"]')!
+    expect(detail.textContent).toContain('启动前确认的配置 openai/old-model · 推理强度 low')
+    expect(detail.textContent).toContain(failure)
+    expect(detail.querySelector('time[datetime="2026-01-01T01:00:30Z"]')).toBeTruthy()
+  })
+
+  it('keeps a clicked version pinned across refresh and opens a newer same-name file only when selected', async () => {
+    const version = (id: string, row: string): FlowWorkVersion => ({ id: `work-${id}`,
+      file: { id: `file-${id}`, name: '缺价.xlsx', version: `file-${id}`, path: `/isolated/${id}/缺价.xlsx` },
+      covered: [row], evidence: [], pending: [],
+    })
+    const first = version('first', 'SKU B')
+    const second = version('second', 'SKU B、F')
+    const state = (revision: number, current: FlowWorkVersion, history: FlowWorkVersion[] = []) => {
+      const office = snapshot('north', '北楼', [], revision)
+      if (office.state !== 'bound') throw new Error('invalid fixture')
+      office.task.workResults = [{ key: 'prices', title: '缺价清单', current, history }]
+      return office
+    }
+    const opening = deferred<ConnectionRpcResult<unknown>>()
+    const call = vi.fn<ConnectionHandle['rpc']['call']>().mockResolvedValueOnce(result(state(1, first)))
+      .mockReturnValueOnce(opening.promise).mockResolvedValueOnce(result(state(2, second, [first]))).mockResolvedValueOnce(result(true))
+    await act(async () => { root.render(<TaskFlow connection={desktop(call).connection} sessionId="north" />) })
+    await click('打开文件 缺价.xlsx')
+    await click('刷新')
+    const select = element.querySelector('select')!
+    expect(select.value).toBe(first.id)
+    expect(call.mock.calls[1]![3]?.aborted).toBe(false)
+    expect(element.querySelector('.aiws-office-coverage')?.textContent).toContain('SKU B')
+    expect(element.querySelector('.aiws-office-coverage')?.textContent).not.toContain('SKU B、F')
+    await act(async () => { opening.settle(result(true)) })
+    await act(async () => {
+      select.value = ''
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(element.querySelector('.aiws-office-coverage')?.textContent).toContain('SKU B、F')
+    await click('打开文件 缺价.xlsx')
+    expect(call.mock.calls.filter(([, method]) => method === 'aiwsOffice/openFile').map(([, , args]) => args)).toEqual([
+      { args: { sessionId: 'north', id: 'file-first' } },
+      { args: { sessionId: 'north', id: 'file-second' } },
     ])
   })
 
@@ -258,7 +368,7 @@ describe('desktop task graph', () => {
       { id: 'attempt-old', state: 'succeeded', runId: 'confirmed-run', files: [] },
     ] }
     const revision = { ...step('revision', '修订'), role: 'revise', state: 'blocked', attempts: [
-      { id: 'attempt-new', state: 'unknown', files: [] },
+      { id: 'attempt-new', state: 'unknown', runId: 'accepted-then-unconfirmed', acceptedAt: '2026-12-03T07:00:00Z', files: [] },
     ] }
     const office = snapshot('north', '北楼', [previous, revision])
     if (office.state !== 'bound') throw new Error('invalid fixture')

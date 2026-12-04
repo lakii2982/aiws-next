@@ -44,6 +44,7 @@ interface FlowTask {
   }[];
   materials: FlowMaterial[];
   steps: FlowStep[];
+  workResults?: FlowWorkResult[];
   deliveries: {
     id: string;
     grade: 'draft' | 'formal';
@@ -55,6 +56,34 @@ interface FlowTask {
     reason?: string;
     conversationId?: string;
   }[];
+}
+interface FlowWorkResult {
+  key: string;
+  title: string;
+  priority?: boolean;
+  stepId?: string;
+  focus?: string;
+  pending?: string[];
+  current?: FlowWorkVersion;
+  history?: FlowWorkVersion[];
+}
+interface FlowEvidence {
+  covered: string[];
+  evidence: string[];
+  pending: string[];
+}
+interface FlowWorkVersion extends FlowEvidence {
+  id: string;
+  file: FlowFile;
+  at?: string;
+  reason?: string;
+  stepId?: string;
+}
+interface FlowCheckpoint extends FlowEvidence {
+  id: string;
+  at?: string;
+  summary?: string;
+  file?: FlowFile;
 }
 interface FlowMaterial {
   id: string;
@@ -79,7 +108,9 @@ interface FlowStep {
   role: string;
   state: string;
   plannedAgent: string;
+  requested?: FlowRunConfiguration;
   dependencies: string[];
+  checkpointDependencies?: string[];
   inputs: {
     name: string;
     version?: string;
@@ -93,17 +124,40 @@ interface FlowStep {
   instruction?: string;
 }
 interface FlowAttempt {
+  routeReason?: string;
   id: string;
   state: string;
   runId?: string;
   agent?: string;
   protocol?: string;
+  requested?: FlowRunConfiguration;
+  actualConfig?: FlowRunConfiguration;
+  claimedAt?: string;
+  submittedAt?: string;
+  acceptedAt?: string;
   startedAt?: string;
+  observedAt?: string;
+  sourceReadIssues?: {
+    sourceId: string;
+    viewId: string;
+    offset: number;
+    at: string;
+    code: string;
+    message: string;
+    mismatches?: number;
+    retryAfterMs?: number;
+  }[];
   endedAt?: string;
   cancelable?: boolean;
   reason?: string;
   summary?: string;
+  troubleshooting?: {
+    error: string;
+    recovery: string;
+    impact: string;
+  }[];
   files: FlowFile[];
+  checkpoints?: FlowCheckpoint[];
   review?: {
     verdict: string;
     version?: string;
@@ -112,12 +166,40 @@ interface FlowAttempt {
       evidence?: string;
       action?: string;
     }[];
+    coverage?: {
+      scope: string;
+      findings: {
+        versionId: string;
+        locator: string;
+      }[];
+      gaps?: string[];
+    }[];
   };
+}
+interface FlowRunConfiguration {
+  adapter?: 'dsh' | 'bridge';
+  agentId?: string;
+  modelProvider?: string;
+  model?: string;
+  reasoningEffort?: string;
+  evidence?: string;
+  verifiedAt?: string;
+  verificationStage?: 'before_prompt';
 }
 interface OfficeAgent {
   id: string;
   name: string;
   capabilities: string[];
+  executionConfigurations?: {
+    provider: string;
+    model: string;
+    reasoningEffort: string;
+  }[];
+  checkpoints?: 1;
+  fileCapabilities?: {
+    capability: string;
+    evidenceId: string;
+  }[];
   enabled: boolean;
   available: boolean;
   protocol?: string;
@@ -130,6 +212,51 @@ interface OfficeAgent {
     message?: string;
   };
 }
+//#endregion
+//#region src/office/base-view.d.ts
+declare const baseViewSource: z.ZodObject<{
+  id: z.ZodString;
+  baseToken: z.ZodString;
+  tableId: z.ZodString;
+  viewId: z.ZodString;
+  fieldIds: z.ZodArray<z.ZodString>;
+  requiredSelect: z.ZodOptional<z.ZodObject<{
+    fieldId: z.ZodString;
+    option: z.ZodString;
+  }, z.core.$strict>>;
+  pageSize: z.ZodOptional<z.ZodNumber>;
+}, z.core.$strict>;
+type BaseViewSource = z.infer<typeof baseViewSource>;
+declare const sourceIssue: z.ZodObject<{
+  sourceId: z.ZodString;
+  viewId: z.ZodString;
+  offset: z.ZodNumber;
+  at: z.ZodString;
+  code: z.ZodString;
+  message: z.ZodString;
+  mismatches: z.ZodOptional<z.ZodNumber>;
+  retryAfterMs: z.ZodOptional<z.ZodNumber>;
+}, z.core.$strip>;
+type SourceReadIssue = z.infer<typeof sourceIssue>;
+//#endregion
+//#region src/office/file-capabilities.d.ts
+declare const fileCapabilities: readonly ["xlsx-read-write", "docx-read", "pdf-text", "pdf-ocr"];
+type FileCapability = typeof fileCapabilities[number];
+interface FileCapabilityEvidence {
+  capability: FileCapability;
+  evidenceId: string;
+  checkedAt?: string;
+  runtime?: string;
+  tool?: string;
+}
+//#endregion
+//#region src/office/report.d.ts
+declare const troubleshooting: z.ZodObject<{
+  error: z.ZodString;
+  recovery: z.ZodString;
+  impact: z.ZodString;
+}, z.core.$strict>;
+type Troubleshooting = z.infer<typeof troubleshooting>;
 //#endregion
 //#region src/office/engine.d.ts
 interface OfficeMaterial {
@@ -150,12 +277,21 @@ interface OutputRef {
 interface InputRef extends OutputRef {
   versionId?: string;
 }
+interface CheckpointInputRef extends InputRef {
+  covered?: string[];
+}
 interface OutputSpec {
   key: string;
   kind: 'file' | 'text';
   filename?: string;
 }
 type ReviewVerdict = 'pass' | 'revise' | 'missing';
+interface CoverageRequirement {
+  id: string;
+  subject: OutputRef;
+  scope: string;
+  evidence: OutputRef[];
+}
 interface StepSpec {
   id: string;
   title: string;
@@ -163,13 +299,27 @@ interface StepSpec {
   executor: {
     kind: 'dsh' | 'bridge';
     agentId?: string;
+    provider?: string;
+    model?: string;
+    reasoningEffort?: string;
   };
+  alternateExecutors?: StepSpec['executor'][];
+  /** Execution budget passed to Bridge, in seconds. */
+  bridgeTimeoutSeconds?: number;
   dependencies: string[];
+  orderOnlyDependencies?: string[];
   materials: string[];
+  fileCapabilities?: FileCapability[];
+  baseViews?: BaseViewSource[];
+  inputScope?: 'fixed' | 'live';
   outputs: OutputSpec[];
   inputs?: InputRef[];
+  checkpointInputs?: CheckpointInputRef[];
+  workFor?: OutputRef;
   review?: InputRef[];
   trustedReviewRequirements?: string;
+  /** Derived from the current delivery plan and frozen with each review run. */
+  reviewCoverageRequirements?: CoverageRequirement[];
   /** Host-only capability marker. It is never accepted from work_plan. */
   native?: {
     kind: 'fast-text-write' | 'fast-text-review';
@@ -182,12 +332,18 @@ interface StepSpec {
 interface DeliveryPlan {
   mode: 'draft' | 'formal';
   outputs: OutputRef[];
+  coverage?: CoverageRequirement[];
 }
 interface PlanVersion {
   revision: number;
   reason: string;
   stepIds: string[];
   delivery?: DeliveryPlan;
+  reassignment?: {
+    stepId: string;
+    attemptId?: string;
+    executor: StepSpec['executor'];
+  };
 }
 interface RunIdentity {
   taskId: string;
@@ -199,6 +355,14 @@ interface ActualRun {
   runId: string;
   agentId: string;
   connection?: string;
+  modelProvider?: string;
+  model?: string;
+  reasoningEffort?: string;
+  configEvidence?: string;
+  configVerifiedAt?: string;
+  configVerificationStage?: 'before_prompt';
+  fileCapabilities?: FileCapabilityEvidence[];
+  acceptedAt?: string;
   startedAt?: string;
   canCancel?: boolean;
 }
@@ -207,19 +371,47 @@ interface RunOutput {
   location?: string;
   text?: string;
 }
+interface WorkCheckpointInput {
+  eventId: string;
+  baseWorkVersionId: string | null;
+  requestHelp?: string;
+  output: RunOutput;
+  covered: string[];
+  evidence: string[];
+  pending?: string[];
+  summary?: string;
+}
 interface ReviewIssue extends OutputRef {
   item: string;
   evidence: string;
   action: string;
+}
+interface CoverageFinding {
+  id: string;
+  findings: {
+    versionId: string;
+    locator: string;
+  }[];
+  gaps?: string[];
 }
 interface ReviewOutput {
   verdict: ReviewVerdict;
   issues?: ReviewIssue[];
   evidence?: string[];
   pending?: string[];
+  coverage?: CoverageFinding[];
 }
-type RunObservation = {
-  state: 'unknown' | 'not-started';
+type RunObservation = ({
+  state: 'unknown';
+  reason?: string;
+} | {
+  state: 'not-started';
+  reason?: string;
+  retryOnResume?: true;
+} | {
+  state: 'accepted';
+  actual: ActualRun;
+  acceptedAt?: string;
   reason?: string;
 } | {
   state: 'running';
@@ -230,14 +422,21 @@ type RunObservation = {
   endedAt?: string;
   reason?: string;
   outputs?: RunOutput[];
+  troubleshooting?: Troubleshooting[];
 } | {
   state: 'succeeded';
   actual: ActualRun;
   endedAt?: string;
   summary?: string;
+  troubleshooting?: Troubleshooting[];
   outputs?: RunOutput[];
   review?: ReviewOutput;
+}) & {
+  sourceReadIssues?: SourceReadIssue[];
 };
+type RunAcceptance = (observation: Extract<RunObservation, {
+  state: 'accepted';
+}>) => Promise<void>;
 interface OfficeArtifact extends RunIdentity {
   versionId: string;
   key: string;
@@ -245,9 +444,40 @@ interface OfficeArtifact extends RunIdentity {
   location: string;
   sha256: string;
 }
+interface OfficeWorkVersion {
+  id: string;
+  eventId: string;
+  eventFingerprint: string;
+  conflictingFingerprints?: string[];
+  deliverable: OutputRef;
+  baseWorkVersionId: string | null;
+  artifact: OfficeArtifact;
+  covered: string[];
+  evidence: string[];
+  pending: string[];
+  summary?: string;
+  disposition: 'published' | 'candidate';
+  reason?: string;
+  requestHelp?: string;
+  checkpointAvailable?: boolean;
+  inputsDigest: string;
+  intentDigest: string;
+  ruleVersion: 1;
+  createdAt: string;
+}
+interface OfficeWorkFocus {
+  focusStepIds?: string[];
+  focusText?: string;
+}
+interface OfficePriority extends OfficeWorkFocus {
+  deliverable: OutputRef | null;
+  revision: number;
+  eventId?: string;
+}
 interface ReviewRecord extends ReviewOutput {
   actual: ActualRun;
   inspected: OfficeArtifact[];
+  inputsDigest?: string;
 }
 interface Dispatch {
   identity: RunIdentity;
@@ -256,8 +486,18 @@ interface Dispatch {
   artifacts: OfficeArtifact[];
   reviewArtifacts: OfficeArtifact[];
   outputLocation: string;
+  routeReason?: string;
+  requiresCheckpoints?: boolean;
+  resumeCheckpoints?: Pick<OfficeWorkVersion, 'artifact' | 'covered' | 'pending'>[];
+  checkpointVersionIds?: string[];
+  workVersionBases?: {
+    deliverable: OutputRef;
+    versionId: string | null;
+    intentDigest: string;
+  }[];
+  workFocus?: OfficeWorkFocus;
 }
-type AttemptState = 'claimed' | 'submitting' | 'unknown' | 'not-started' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'conflicting';
+type AttemptState = 'claimed' | 'submitting' | 'unknown' | 'not-started' | 'accepted' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'conflicting';
 interface RunEvidence {
   state: RunObservation['state'];
   fingerprint: string;
@@ -269,10 +509,15 @@ interface Attempt {
   dispatch: Dispatch;
   state: AttemptState;
   claimedAt: string;
+  submittedAt?: string;
+  observedAt?: string;
+  sourceReadIssues?: SourceReadIssue[];
+  acceptedAt?: string;
   actual?: ActualRun;
   reason?: string;
   endedAt?: string;
   summary?: string;
+  troubleshooting?: Troubleshooting[];
   artifacts: OfficeArtifact[];
   review?: ReviewRecord;
   evidence: RunEvidence[];
@@ -296,8 +541,10 @@ interface DeliveryReceipt {
   artifacts: OfficeArtifact[];
   reviews: ReviewRecord[];
   status: 'pending' | 'presented';
+  presentationCommittedAt?: string;
   presentationId?: string;
   createdAt: string;
+  supersededAt?: string;
   reason?: string;
 }
 interface OfficeTask {
@@ -308,12 +555,16 @@ interface OfficeTask {
   intent: string;
   revision: number;
   phase: 'awaiting-authorization' | 'active' | 'paused' | 'stopped';
+  phaseRevision?: number;
   plan?: PlanVersion;
   planHistory: PlanVersion[];
   materials: OfficeMaterial[];
   materialHistory: OfficeMaterial[];
   steps: OfficeStep[];
   receipts: DeliveryReceipt[];
+  workVersions?: OfficeWorkVersion[];
+  priority?: OfficePriority;
+  priorityHistory?: OfficePriority[];
 }
 interface OfficeArtifacts {
   outputLocation(identity: RunIdentity): string;
@@ -333,6 +584,7 @@ type FilePreview = {
 interface WorkerInput {
   name: string;
   version: string;
+  sha256?: string;
   path: string;
   stepId?: string;
   key?: string;
@@ -342,6 +594,7 @@ interface WorkPackage {
   cwd: string;
   inputs: WorkerInput[];
   prompt: string;
+  fileCapabilities?: FileCapabilityEvidence[];
   /** The actual producer for a narrowly scoped independent review. */
   sourceRun?: Pick<ActualRun, 'provider' | 'runId'>;
 }
@@ -350,18 +603,27 @@ declare class OfficeFiles implements OfficeArtifacts {
   constructor(root: string);
   attempt(identity: RunIdentity): string;
   outputLocation(identity: RunIdentity): string;
-  prepare(dispatch: Dispatch): Promise<WorkPackage>;
+  prepare(dispatch: Dispatch, fixed?: boolean): Promise<WorkPackage>;
   register(dispatch: Dispatch, output: RunOutput): Promise<{
     location: string;
     sha256: string;
   }>;
   check(artifact: OfficeArtifact): Promise<boolean>;
+  openWorkVersion(artifact: OfficeArtifact): Promise<string>;
   workerInputPreview(work: WorkPackage, path: string, byteLimit?: number): Promise<FilePreview>;
+  artifactPreview(artifact: OfficeArtifact, byteLimit?: number, start?: number): Promise<FilePreview>;
   workerReport(dispatch: Dispatch, result: unknown): Promise<void>;
+  bridgeCheckpointReport(dispatch: Dispatch, filename: string): Promise<unknown>;
   resultReport(dispatch: Dispatch, bridge?: boolean): Promise<any>;
 }
 //#endregion
 //#region src/office/bridge.d.ts
+type CheckpointConsumer = (actual: ActualRun, input: WorkCheckpointInput) => Promise<{
+  eventId: string;
+  versionId: string;
+  disposition: 'candidate' | 'published';
+  reason?: string;
+}>;
 interface SettingState {
   enabled: string[];
   checks: Record<string, NonNullable<OfficeAgent['check']>>;
@@ -377,8 +639,7 @@ declare class OfficeBridge {
   private agents;
   private refreshedAt;
   private readonly probes;
-  constructor(files: OfficeFiles, settings: SettingAccess, server?: string | undefined);
-  private bridgeServer;
+  constructor(files: OfficeFiles, settings: SettingAccess, server?: string);
   private discovery;
   list(): Promise<OfficeAgent[]>;
   set(id: string, enabled: boolean): Promise<boolean>;
@@ -392,8 +653,18 @@ declare class OfficeBridge {
     reason?: undefined;
   }>;
   private stateEnv;
-  start(dispatch: Dispatch, work: WorkPackage): Promise<RunObservation>;
-  inspect(dispatch: Dispatch, prior?: ActualRun): Promise<RunObservation>;
+  eligibility(executor: StepSpec['executor'], requiresCheckpoints?: boolean, requiredFiles?: readonly FileCapability[]): Promise<{
+    available: boolean;
+    reason: string;
+  } | {
+    available: boolean;
+    reason?: undefined;
+  }>;
+  private runs;
+  start(dispatch: Dispatch, work: WorkPackage, onCheckpoint?: CheckpointConsumer, accepted?: RunAcceptance): Promise<RunObservation>;
+  inspect(dispatch: Dispatch, prior?: ActualRun, onCheckpoint?: CheckpointConsumer): Promise<RunObservation>;
+  private readCheckpoints;
+  private outputReport;
   cancel(dispatch: Dispatch, actual: ActualRun): Promise<RunObservation>;
 }
 //#endregion
@@ -426,6 +697,11 @@ interface CoreOpenInput {
   project?: string;
   jid?: string;
   newTask?: boolean;
+}
+interface BoundRecovery {
+  sessionId: string;
+  jid?: string;
+  projectId?: string;
 }
 type CoreOpenResult = {
   status: 'opened';
@@ -467,6 +743,8 @@ declare class CoreOffice<T extends OfficeRecord = OfficeTask> {
   task(jid: string, project?: string): Promise<CoreTask>;
   private sessionJob;
   session(sessionId: string): Promise<CoreTask | undefined>;
+  /** Core authenticates the current binding before reconciling this one task. */
+  reconcileBoundJob(input: BoundRecovery): Promise<CoreTask>;
   /** Only the display path may read Core's local commit mirror. Commands still go through Core. */
   flowSession(sessionId: string, fresh?: boolean): Promise<FlowRecord<T> | undefined>;
   private localFlowSession;
@@ -619,6 +897,19 @@ declare class NativeOffice {
   private readonly allocations;
   private readonly running;
   constructor(ctx: Context, files: OfficeFiles);
+  configurations(): Promise<{
+    provider: string;
+    model: string;
+    reasoningEfforts: string[];
+  }[]>;
+  eligibility(executor: StepSpec['executor']): Promise<{
+    available: boolean;
+    reason: string;
+  } | {
+    available: boolean;
+    reason?: undefined;
+  }>;
+  configurationEvidence(agent: Agent, dispatch: Dispatch): ActualRun | undefined;
   worker(agent: Agent): Allocation | undefined;
   start(dispatch: Dispatch, work: WorkPackage, owner: Agent): Promise<RunObservation>;
   inspect(dispatch: Dispatch): Promise<RunObservation>;
@@ -646,12 +937,16 @@ declare class OfficeHost {
   readonly materials: OfficeMaterials;
   readonly bridge: OfficeBridge;
   readonly native: NativeOffice;
+  private readonly baseViews;
   private readonly current;
   private readonly sessionWork;
   private readonly ticks;
   private readonly pumping;
+  private readonly deliveryChecks;
+  private readonly blockedRescans;
   private readonly receiptWaits;
   private readonly controlling;
+  private readonly probes;
   private closed;
   private constructor();
   private engine;
@@ -681,15 +976,20 @@ declare class OfficeHost {
   onControllerIdle(agent: Agent): void;
   private schedule;
   private pump;
+  private checkDelivery;
   private notify;
   private hasMessage;
   private availability;
+  private inspectNative;
+  private probeFiles;
   private start;
   private receiptMessage;
   private findReceipt;
   private presentReceipt;
   snapshot(sessionId: string, fresh?: boolean): Promise<TaskSnapshot>;
   openFile(sessionId: string, id: string, signal: AbortSignal): Promise<boolean>;
+  private fastTextExecutor;
+  private recordCheckpoint;
   workerTools(agent: Agent): ToolSpec[];
   controllerTools(agent: Agent): ToolSpec[];
 }

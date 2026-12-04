@@ -7,19 +7,22 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import { isUtf8 } from 'node:buffer'
 import { mkdir, realpath } from 'node:fs/promises'
-import { basename, extname, join } from 'node:path'
+import { basename, dirname, extname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { z } from 'zod'
-import type { FlowFile, FlowMaterial, FlowTask, TaskSnapshot } from '../office-client/contract.ts'
+import type { FlowFile, FlowMaterial, FlowTask, FlowWorkVersion, TaskSnapshot } from '../office-client/contract.ts'
+import { baseViewSource, OfficeBaseViews } from './base-view.ts'
 import { OfficeBridge } from './bridge.ts'
-import { CoreOffice, type CoreTask } from './core.ts'
-import { coordinatorPlan, OfficeEngine, OfficeError, stepReason, stepStatus, type DeliveryReceipt, type Dispatch, type OfficeArtifact, type OfficeMaterial, type OfficeTask, type StepSpec } from './engine.ts'
+import { CoreError, CoreOffice, type CoreTask } from './core.ts'
+import { coordinatorPlan, currentWorkVersions, OfficeEngine, OfficeError, stepReason, stepStatus, unboundDependencies, type ActualRun, type DeliveryReceipt, type Dispatch, type OfficeArtifact, type OfficeMaterial, type OfficeTask, type OfficeWorkVersion, type OutputRef, type RunAcceptance, type RunObservation, type StepSpec, type WorkCheckpointInput } from './engine.ts'
 import { fastTextReviewPrefix, fastTextWritePrefix, isFastTextReview, isFastTextWrite, leaf, OfficeFiles, pinFile, readRegularFile, sha256 } from './files.ts'
+import { fileCapabilities, OfficeFileProbes, type FileCapability, type FileProbeShell } from './file-capabilities.ts'
 import { OfficeLedger, type AttachmentPart, type HumanMessage, type PendingIntake } from './ledger.ts'
 import { OfficeMaterials, type MaterialInput, type OfficeAttachmentRef } from './materials.ts'
-import { NativeOffice, officeMessage, storedSession } from './native.ts'
+import { fixedWorkerScope, NativeOffice, officeMessage, storedSession } from './native.ts'
 import { answerBatch, controlLabels, firstProjects, moreProjects, nextProjectOffset, projectLabel, projectQuestion, questionBatch, rankProjects } from './questions.ts'
-import { workerReport } from './report.ts'
+import { workCheckpoint, workerReport } from './report.ts'
+import { buildWorkbook, inspectOffice, officeInputLimit, readScopedOffice, writeScopedWorkbook } from './scoped-office.ts'
 
 const name = z.string().trim().min(1).max(210)
 const short = z.string().trim().min(1).max(1000)
@@ -27,19 +30,35 @@ const instruction = z.string().trim().min(1).max(9000)
 const key = z.string().trim().regex(/^[a-zA-Z][\w-]{0,60}$/u)
 const jidSchema = z.string().trim().regex(/^JOB-[0-9]+$/u)
 const revision = z.number().int().positive()
+const versionId = z.string().regex(/^[a-f0-9]{64}$/u)
 const ref = z.object({ stepId: key, key }).strict()
-const inputRef = ref.extend({ versionId: z.string().regex(/^[a-f0-9]{64}$/u).optional() })
+const inputRef = ref.extend({ versionId: versionId.optional() })
+const executor = z.object({
+  kind: z.enum(['dsh', 'bridge']), agentId: key.optional(),
+  provider: name.optional(), model: name.optional(), reasoningEffort: name.optional(),
+}).strict()
 const step = z.object({
   id: key, title: short, instructions: instruction,
-  executor: z.object({ kind: z.enum(['dsh', 'bridge']), agentId: key.optional() }).strict(),
-  dependencies: z.array(key), materials: z.array(key),
+  executor, alternateExecutors: z.array(executor).optional(),
+  bridgeTimeoutSeconds: z.number().int().positive().max(Math.floor(2_147_483_647 / 1000)).optional(),
+  dependencies: z.array(key), orderOnlyDependencies: z.array(key).optional(), materials: z.array(key),
+  fileCapabilities: z.array(z.enum(fileCapabilities)).min(1).max(fileCapabilities.length).optional(),
+  baseViews: z.array(baseViewSource).min(1).max(20).optional(),
+  inputScope: z.enum(['fixed', 'live']).optional(),
   outputs: z.array(z.object({ key, kind: z.enum(['file', 'text']), filename: name.optional() }).strict()),
-  inputs: z.array(inputRef).optional(), review: z.array(inputRef).optional(),
+  inputs: z.union([z.array(inputRef), z.literal('all-dependency-outputs')]).optional(),
+  checkpointInputs: z.array(inputRef.extend({ covered: z.array(short).min(1).max(200).optional() })).optional(),
+  workFor: ref.optional(), review: z.array(inputRef).optional(),
   when: z.object({ stepId: key, verdict: z.enum(['pass', 'revise', 'missing']) }).strict().optional(),
 }).strict()
 const plan = z.object({
   jid: jidSchema, revision, reason: short, steps: z.array(step).optional(),
-  delivery: z.object({ mode: z.enum(['draft', 'formal']), outputs: z.array(ref).min(1) }).strict().optional(),
+  edit: z.object({ basePlanRevision: revision, steps: z.array(step).min(1) }).strict().optional(),
+  delivery: z.object({
+    mode: z.enum(['draft', 'formal']), outputs: z.array(ref).min(1),
+    coverage: z.array(z.object({ id: key, subject: ref, scope: short, evidence: z.array(ref).min(1).max(200) }).strict()).min(1).max(200).optional(),
+  }).strict().optional(),
+  clearDelivery: z.literal(true).optional(),
 }).strict()
 const textFileExtensions = new Set(['', '.txt', '.md', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.html', '.htm', '.svg'])
 const material = z.object({
@@ -50,6 +69,7 @@ const material = z.object({
 const fastText = z.object({
   filename: name,
   instructions: instruction,
+  executor: executor.extend({ kind: z.literal('dsh'), agentId: z.never().optional() }).optional(),
 }).strict()
 
 function singleTextFileRequest(intent: string, filename: string) {
@@ -96,8 +116,25 @@ function canonicalStep(value: unknown): string {
 /** Native capability markers are host-owned. Restore one only for an unchanged
  * coordinator step, so copying work_status cannot accidentally re-run it. */
 function sameTrustedStep(previous: StepSpec, proposed: StepSpec) {
-  const editable = ({ title: _title, native: _native, trustedReviewRequirements: _requirements, ...step }: StepSpec) => step
+  const editable = ({ title: _title, native: _native, trustedReviewRequirements: _requirements, reviewCoverageRequirements: _coverage, ...step }: StepSpec) => step
   return canonicalStep(editable(previous)) === canonicalStep(editable(proposed))
+}
+
+function resolvePlanInputs(proposed: z.infer<typeof step>[], current: StepSpec[] = []): StepSpec[] {
+  const byId = new Map(proposed.map(item => [item.id, item]))
+  const steps = proposed.map(({ inputs, ...item }) => {
+    if (inputs === undefined) return item
+    if (inputs !== 'all-dependency-outputs') return { ...item, inputs }
+    return { ...item, inputs: item.dependencies.flatMap(stepId => item.orderOnlyDependencies?.includes(stepId) ? []
+      : (byId.get(stepId)?.outputs ?? []).map(output => ({ stepId, key: output.key }))) }
+  })
+  for (const item of steps) {
+    const previous = current.find(step => step.id === item.id)
+    if (previous && sameTrustedStep(previous, item)) continue
+    const unbound = unboundDependencies(item, steps)
+    if (unbound.length) throw new Error(`步骤 ${item.id} 依赖 ${unbound.join('、')} 但未引用其产物。请填写 inputs、review 或 checkpointInputs，或用 inputs="all-dependency-outputs" 挂载所有依赖输出。纯顺序依赖填写 orderOnlyDependencies。`)
+  }
+  return steps
 }
 
 export interface OfficeConfig {
@@ -125,7 +162,12 @@ function planOnly(text: string) {
   return /先[^。；，,\n]{0,16}(?:看|给|展示|审)[^。；，,\n]{0,12}计划(?!表)|(?:只|仅)[^。；，,\n]{0,6}(?:要|看|做|给|提供)(?:一份|一个)?计划(?!表)|(?:show|review)[^.!?\n]{0,30}plan[^.!?\n]{0,20}before (?:you )?(?:start|execute)/iu.test(request)
 }
 const requestsNew = (text: string) => /新试单|新(?:交办|任务)|另(?:开|建|起)|new (?:task|request)/iu.test(text)
+const requestsContinuation = (text: string) => /续办|接着(?:做|处理|执行)|接续(?:原|这|当前)|继续(?:吧|\s*[。！!]|$)|\b(?:resume|continue)\b/iu.test(text)
+const asksForStatus = (text: string) => /(?:查看|查询|刷新|看看|读一下).{0,32}(?:状态|进度|流程图|计划|任务)|(?:状态|进度|流程图)(?:[。！.!\s]*$|.{0,20}(?:怎么样|如何|刷新))|\b(?:check|show|refresh|read)\b.{0,32}\b(?:status|progress|plan)\b/iu.test(text)
 const changesMaterial = (text: string) => /替代|替换|换成|更新|补(?:件|发|充)|replace|updated/iu.test(text)
+const changesPriority = (text: string) => /优先|加急|先[给做查看发处出交]|(?:^|[，,。！!\s])先\S|会议.{0,16}先|\b(?:prioriti[sz]e|priority|first|urgent)\b/iu.test(text)
+const clearsPriority = (text: string) => /(?:取消|去掉|不再|恢复|不用).{0,10}(?:优先|加急)|(?:clear|remove|reset).{0,14}priority/iu.test(text)
+const asksAboutPriority = (text: string) => /[？?]|如果|要不要|是否|能否|\b(?:whether|if)\b/iu.test(text)
 const commands = {
   pause: /(?:暂停|停一下|先停|pause)/iu,
   continue: /(?:按.{0,18}计划.{0,6}(?:开始|执行)|(?:可以|请|现在)(?:开始|执行|继续)|^(?:(?:好|可以)[，, ]+)?(?:开始|开始吧|执行|继续)[。！!\s]*$|恢复执行|继续(?:执行|处理|这项|这个)|^start\b|^(?:resume|continue)\b)/iu,
@@ -175,6 +217,50 @@ function toFile(artifact: OfficeArtifact): FlowFile {
   return { id: artifact.versionId, name: basename(artifact.location), version: artifact.versionId, sha256: artifact.sha256, path: artifact.location }
 }
 
+function sameOutput(left: OutputRef, right?: OutputRef | null) {
+  return left.stepId === right?.stepId && left.key === right.key
+}
+
+function requestedConfiguration(executor: StepSpec['executor']) {
+  return {
+    adapter: executor.kind, agentId: executor.agentId, modelProvider: executor.provider,
+    model: executor.model, reasoningEffort: executor.reasoningEffort,
+  }
+}
+
+function toWorkVersion(entry: OfficeWorkVersion): FlowWorkVersion {
+  return {
+    id: entry.id, file: toFile(entry.artifact), covered: entry.covered, evidence: entry.evidence,
+    pending: entry.pending, at: entry.createdAt, reason: entry.reason, stepId: entry.artifact.stepId,
+  }
+}
+
+function publishedWorkResults(task: OfficeTask) {
+  if (!task.workVersions?.length && !task.priority && !task.steps.some(step => step.spec.workFor)) return
+  const published = currentWorkVersions(task)
+  return (task.plan?.delivery?.outputs ?? []).map(ref => {
+    const current = task.steps.filter(step => task.plan!.stepIds.includes(step.id))
+    const step = current.find(step => step.spec.id === ref.stepId)
+    const maker = current.find(step => sameOutput(ref, step.spec.workFor))
+    const definition = step?.spec.outputs.find(output => output.key === ref.key)
+    const version = published.find(entry => sameOutput(entry.deliverable, ref))
+    const history = task.workVersions?.filter(entry => entry.disposition === 'published' && entry.id !== version?.id
+      && sameOutput(entry.deliverable, ref)).map(toWorkVersion)
+    return {
+      key: `${ref.stepId}/${ref.key}`, title: definition?.filename ?? step?.spec.title ?? ref.key,
+      priority: sameOutput(ref, task.priority?.deliverable), stepId: maker?.id ?? step?.id,
+      focus: sameOutput(ref, task.priority?.deliverable) ? task.priority?.focusText : undefined,
+      current: version && toWorkVersion(version), history,
+    }
+  }).sort((a, b) => Number(b.priority) - Number(a.priority))
+}
+
+function scopedEvidence(task: OfficeTask, id: string) {
+  return task.steps.flatMap(step => step.attempts.flatMap(attempt => attempt.artifacts)).find(item => item.versionId === id)
+    ?? task.workVersions?.find(version => (version.disposition === 'published' || version.checkpointAvailable)
+      && version.artifact.versionId === id)?.artifact
+}
+
 function planSummary(task: OfficeTask): string | undefined {
   if (!task.plan) return
   const current = task.plan.stepIds.map(id => task.steps.find(step => step.id === id)!).filter(Boolean)
@@ -184,9 +270,10 @@ function planSummary(task: OfficeTask): string | undefined {
     ...current.map(step => {
       const executor = step.spec.executor.kind === 'dsh' ? 'DSH 子代理' : step.spec.executor.agentId ?? '本地代理'
       const dependencies = step.spec.dependencies.length ? `，前置 ${step.spec.dependencies.join('、')}` : ''
+      const checkpoints = step.spec.checkpointInputs?.map(ref => `${ref.stepId}/${ref.key}`).join('、')
       const produced = step.spec.outputs.length ? `，产出 ${step.spec.outputs.map(output => output.filename ?? output.key).join('、')}` : ''
       const review = step.spec.review?.length ? '，独立复核' : ''
-      return `${step.spec.id} · ${step.spec.title} · ${executor}${dependencies}${produced}${review}`
+      return `${step.spec.id} · ${step.spec.title} · ${executor}${dependencies}${checkpoints ? `，检查点 ${checkpoints}` : ''}${produced}${review}`
     }),
     outputs ? `交付 ${task.plan.delivery!.mode === 'formal' ? '正式版' : '初稿'} · ${outputs}` : undefined,
     task.phase === 'awaiting-authorization' ? '状态 · 已展示计划，等待你的明确放行。' : undefined,
@@ -204,29 +291,53 @@ export function projectTask(task: OfficeTask, title?: string): FlowTask {
     waiting: task.phase === 'awaiting-authorization' ? '计划尚未授权执行' : latestDelivery?.reason,
     planRevision: task.plan?.revision, planReason: task.plan?.reason, planHistory: task.planHistory.map(p => ({ revision: p.revision, reason: p.reason, stepIds: p.stepIds })),
     materials: [...task.materials.map(input => toMaterial(input)), ...task.materialHistory.map(input => toMaterial(input, true))],
+    workResults: publishedWorkResults(task),
     steps: task.steps.map(step => {
       const last = step.attempts.at(-1)
       const historical = !current.has(step.id)
       const lastPlan = [...task.planHistory, ...(task.plan ? [task.plan] : [])].findLast(plan => plan.stepIds.includes(step.id))
-      const dependencies = step.spec.dependencies.map(id => historical
+      const resolveDependency = (id: string) => historical
         ? lastPlan?.stepIds.find(candidate => task.steps.find(node => node.id === candidate)?.spec.id === id) ?? id
-        : now.get(id) ?? id)
+        : now.get(id) ?? id
+      const dependencies = step.spec.dependencies.map(resolveDependency)
+      const checkpointDependencies = step.spec.checkpointInputs?.map(ref => resolveDependency(ref.stepId))
       return {
         id: step.id, title: step.spec.title, role: step.spec.review?.length ? '复核' : '执行', state: stepStatus(task, step),
         plannedAgent: step.spec.executor.kind === 'dsh' ? 'DSH 子代理' : step.spec.executor.agentId ?? '本地代理',
-        dependencies, historical, supersededBy: step.replacedBy,
+        requested: requestedConfiguration(step.spec.executor),
+        dependencies, checkpointDependencies, historical, supersededBy: step.replacedBy,
         retryOf: step.spec.when?.verdict === 'revise' ? now.get(step.spec.when.stepId) : undefined, instruction: step.spec.instructions, reason: stepReason(task, step),
         inputs: last ? [
           ...last.dispatch.materials.map(input => ({ name: input.name, version: input.version, state: input.status })),
-          ...[...new Map([...last.dispatch.artifacts, ...last.dispatch.reviewArtifacts].map(input => [input.versionId, input])).values()]
+          ...[...new Map([...last.dispatch.artifacts, ...last.dispatch.reviewArtifacts, ...(last.dispatch.resumeCheckpoints ?? []).map(batch => batch.artifact)].map(input => [input.versionId, input])).values()]
             .map(input => ({ name: basename(input.location), version: input.versionId })),
         ] : task.materials.filter(input => step.spec.materials.includes(input.id)).map(input => ({ name: input.name, version: input.version, state: input.status })),
         attempts: step.attempts.map(attempt => ({
           id: attempt.dispatch.identity.attemptId, state: attempt.state, runId: attempt.actual?.runId,
           agent: attempt.actual?.agentId, protocol: attempt.actual?.connection, startedAt: attempt.actual?.startedAt,
+          claimedAt: attempt.claimedAt, submittedAt: attempt.submittedAt, observedAt: attempt.observedAt,
+          sourceReadIssues: attempt.sourceReadIssues,
+          acceptedAt: attempt.acceptedAt ?? attempt.actual?.acceptedAt,
+          requested: requestedConfiguration(attempt.dispatch.step.executor), routeReason: attempt.dispatch.routeReason,
+          actualConfig: attempt.actual && {
+            adapter: attempt.actual.provider, agentId: attempt.actual.agentId, modelProvider: attempt.actual.modelProvider,
+            model: attempt.actual.model, reasoningEffort: attempt.actual.reasoningEffort, evidence: attempt.actual.configEvidence,
+            verifiedAt: attempt.actual.configVerifiedAt, verificationStage: attempt.actual.configVerificationStage,
+          },
           endedAt: attempt.endedAt, cancelable: attempt.actual?.canCancel, reason: attempt.reason, summary: attempt.summary,
-          files: attempt.artifacts.map(toFile), review: attempt.review && {
+          troubleshooting: attempt.troubleshooting,
+          files: attempt.artifacts.map(toFile),
+          checkpoints: task.workVersions?.filter(entry => entry.artifact.stepId === step.id
+            && entry.artifact.attemptId === attempt.dispatch.identity.attemptId).map(entry => ({
+            id: entry.id, at: entry.createdAt, summary: entry.summary ?? entry.reason, covered: entry.covered, evidence: entry.evidence, pending: entry.pending,
+            file: entry.disposition === 'published' || entry.checkpointAvailable ? toFile(entry.artifact) : undefined,
+          })),
+          review: attempt.review && {
             verdict: attempt.review.verdict, version: attempt.review.inspected.map(item => item.versionId).join('、'),
+            coverage: attempt.review.coverage?.map(item => ({
+              scope: attempt.dispatch.step.reviewCoverageRequirements?.find(requirement => requirement.id === item.id)?.scope ?? item.id,
+              findings: item.findings, gaps: item.gaps,
+            })),
             issues: (attempt.review.issues ?? []).map(issue => ({ item: issue.item, evidence: issue.evidence, action: issue.action })),
           },
         })),
@@ -241,12 +352,16 @@ export function projectTask(task: OfficeTask, title?: string): FlowTask {
 }
 
 export class OfficeHost {
+  private readonly baseViews = new OfficeBaseViews()
   private readonly current = new Map<string, Agent>()
   private readonly sessionWork = new Map<string, Promise<void>>()
   private readonly ticks = new Map<string, NodeJS.Timeout>()
   private readonly pumping = new Map<string, { requested: boolean }>()
+  private readonly deliveryChecks = new Set<string>()
+  private readonly blockedRescans = new Set<string>()
   private readonly receiptWaits = new Map<string, { owner: Agent; finish: () => void }>()
   private readonly controlling = new Map<string, Promise<void>>()
+  private readonly probes = new OfficeFileProbes()
   private closed = false
   private constructor(
     readonly ctx: Context, readonly core: CoreOffice, readonly files: OfficeFiles,
@@ -258,29 +373,29 @@ export class OfficeHost {
 
   static async create(ctx: Context, config: OfficeConfig) {
     const workspace = config.workspaceRoot || process.env.AIWS_WORKSPACE
-    const launcher = config.launcher || process.env.AIWS_CORE_LAUNCHER || process.env.AIWS_MCP_LAUNCHER
-    if (!workspace || !launcher) throw new Error('请在 DSH 的 aiws-next 插件配置中设置 workspaceRoot 和 launcher。')
+    if (!workspace) throw new Error('请在 DSH 的 aiws-next 插件配置中设置 workspaceRoot。')
     const canonical = await realpath(workspace)
     const location = join(canonical, '.workspace', 'next-office')
     await mkdir(location, { recursive: true, mode: 0o700 })
     if (await realpath(location) !== location) throw new Error('办公状态目录不可信')
-    const core = new CoreOffice({ workspace: canonical, launcher })
+    const core = new CoreOffice({ workspace: canonical })
     const ledger = new OfficeLedger(join(location, 'admission'))
     const files = new OfficeFiles(location)
     const roots = [...(config.materialRoots ?? []), canonical,
       join(homedir(), 'Desktop'), join(homedir(), 'Documents'), join(homedir(), 'Downloads')]
     const store = new OfficeMaterials({ root: join(location, 'materials'), core, allowedRoots: roots,
       attachments: reference => OfficeHost.readAttachment(ctx, ledger, reference) })
-    const bridge = new OfficeBridge(files, { read: () => ledger.settings(), update: change => ledger.editSettings(change) }, config.bridgeServer)
+    const bridge = new OfficeBridge(files, { read: () => ledger.settings(), update: change => ledger.editSettings(change) })
     const host = new OfficeHost(ctx, core, files, ledger, store, bridge, new NativeOffice(ctx, files))
     host.engine = new OfficeEngine(core, {
       available: dispatch => host.availability(dispatch),
-      start: dispatch => host.start(dispatch),
-      inspect: (dispatch, actual) => dispatch.step.executor.kind === 'bridge' ? bridge.inspect(dispatch, actual) : host.native.inspect(dispatch),
+      start: (dispatch, accepted) => host.start(dispatch, accepted),
+      inspect: (dispatch, actual) => dispatch.step.executor.kind === 'bridge'
+        ? bridge.inspect(dispatch, actual, (run, input) => host.recordCheckpoint(dispatch, run, input)) : host.inspectNative(dispatch),
       cancel: (dispatch, actual) => dispatch.step.executor.kind === 'bridge' ? bridge.cancel(dispatch, actual) : host.native.cancel(dispatch),
     }, files, {
       find: receipt => host.findReceipt(receipt),
-      present: receipt => host.presentReceipt(receipt),
+      present: (receipt, commit) => host.presentReceipt(receipt, commit),
     })
     return host
   }
@@ -290,6 +405,7 @@ export class OfficeHost {
     for (const wait of this.receiptWaits.values()) wait.finish()
     for (const timer of this.ticks.values()) clearTimeout(timer)
     this.ticks.clear()
+    this.blockedRescans.clear()
     this.core.close()
   }
 
@@ -449,8 +565,9 @@ export class OfficeHost {
     // This is the idempotency record: a prior click may have completed after
     // the UI lost its response.  Read its actual state instead of treating a
     // persisted answer as proof of success.
-    if (task.phase === target && task.revision !== revision) return task
-    if (task.revision !== revision) throw new Error('控制卡对应的任务修订已经变化，请重新查看任务。')
+    if (task.phase === target && revision < task.revision) return task
+    const minimum = task.phase === 'awaiting-authorization' ? task.revision : task.phaseRevision ?? task.revision
+    if (revision > task.revision || revision < minimum) throw new Error('控制卡对应的任务状态已经变化，请重新查看任务。')
     if (!allowedControl(task, command)) throw new Error('这个操作不适用于任务当前阶段。')
     const changed = await this.engine.control(jid, revision, command)
     this.track(agent, jid)
@@ -545,15 +662,35 @@ export class OfficeHost {
     const pending = log.pending?.requestId === requestId ? log.pending : undefined
     const prior = log.requests[requestId]
     const attached = this.rawMaterials(agent.id, original)
-    const bound = await this.core.session(agent.id)
     let exactProject = requested ? await this.core.resolveProject(requested) : undefined
     if (requested !== confirmedChoice && projectId && exactProject && projectId !== exactProject.id) throw new Error('真人消息中的项目名称和项目号不一致。')
     if (namedProject && namedProject !== requested && exactProject?.id !== (await this.core.resolveProject(namedProject))?.id) {
       throw new Error('真人消息中的项目范围不一致。')
     }
     if (explicit && requested && !exactProject) throw new Error('无法唯一确认续办消息中的项目，请选择明确项目。')
+    const planRestriction = pending?.planOnly ?? planOnly(original.text)
+    const proceeding = requestsContinuation(selection) || commands.continue.test(selection)
+    const canRecover = Boolean(proceeding && !asksForStatus(selection)
+      && !args.newTask && !probableNew && !requestsNew(selection) && !planRestriction && !/[？?]/u.test(selection)
+      && !/(?:不(?:要|需|必)?|别|勿)\s*(?:续办|继续|接着做|接着处理)|\b(?:don't|do not|never|without)\s+(?:resume|continue)\b/iu.test(selection)
+      && (explicit || !log.pending) && (!requested || exactProject))
+    let recoveredJob: string | undefined
+    const resume = async <T>(action: () => Promise<T>, jid = explicit): Promise<T> => {
+      try { return await action() }
+      catch (error) {
+        if (!(error instanceof CoreError) || error.code !== 'REMOTE_DRIFT' || !canRecover || recoveredJob) throw error
+        const repaired = await this.core.reconcileBoundJob({ sessionId: agent.id, jid, projectId: exactProject?.id })
+        recoveredJob = repaired.jid
+        return action()
+      }
+    }
+    // Explicit targets are never repaired by following an unrelated existing binding.
+    const bound = explicit ? undefined : await resume(() => this.core.session(agent.id), prior?.jid)
+    if (!explicit && recoveredJob && recoveredJob !== bound?.jid) {
+      throw new CoreError('INVALID_SCOPE', '原会话的任务绑定已变化，无法续办。')
+    }
     if (!explicit && !probableNew && !pending && bound && !prior) {
-      const existing = await this.core.load(bound.jid)
+      const existing = await resume(() => this.core.load(bound.jid), bound.jid)
       if (!existing) return { status: 'unsupported', jid: bound.jid, message: '历史任务可以在 Core 查询，当前插件保留其原记录。请明确交办新任务。' }
       if (requested && exactProject?.id !== bound.projectId) {
         return { status: 'choose_scope', jid: bound.jid, question: { id: 'scope', question: '这项交办要接到哪项工作？',
@@ -575,7 +712,6 @@ export class OfficeHost {
     if (confirmed && exactProject && confirmed !== exactProject.id) throw new Error('同一请求已经确认到另一个项目。')
     const targetProject = exactProject?.id ?? confirmed ?? (probableNew && !requested ? bound?.projectId : undefined)
     const originTask = explicit ?? prior?.jid
-    const planRestriction = pending?.planOnly ?? planOnly(original.text)
     if (!originTask) {
       const candidates = pending?.projects.length ? pending.projects : targetProject ? [] : rankProjects(await this.core.projects(), original)
       const materials = pending?.materials ?? await this.receiveMaterials(attached)
@@ -594,14 +730,16 @@ export class OfficeHost {
           materials: materials.map(input => toMaterial(input)), required: planRestriction ? '先看计划' : undefined }
       }
     }
-    const opened = await this.core.open({
+    const openTask = () => this.core.open({
       sessionId: agent.id, requestId, intent: original.text.trim() || '处理对话附件',
       project: targetProject, jid: originTask, newTask: !originTask,
     })
+    const opened = await (originTask ? resume(openTask, originTask) : openTask())
     if (opened.status === 'candidates') return { ...opened, question: opened.projects.length ? {
       id: 'scope', question: '本次工作属于哪个项目？', options: opened.projects.map(p => ({ label: projectLabel(p) })),
     } : undefined }
-    let task = await this.core.load(opened.task.jid)
+    const loadTask = () => this.core.load(opened.task.jid)
+    let task = await (originTask ? resume(loadTask, opened.task.jid) : loadTask())
     if (!task && explicit) return { status: 'unsupported', jid: opened.task.jid, message: '当前插件保留此历史任务，请用 Core 查看历史内容。' }
     if (!task) {
       const incoming = original.id === latest.id ? attached : [...attached, ...this.rawMaterials(agent.id, latest)]
@@ -669,6 +807,7 @@ export class OfficeHost {
     const wait = this.receiptWaits.get(jid)
     if (wait && wait.owner !== agent) wait.finish()
     this.current.set(jid, agent)
+    this.blockedRescans.add(jid)
     this.schedule(jid, 0)
   }
 
@@ -702,7 +841,10 @@ export class OfficeHost {
   }
 
   onControllerIdle(agent: Agent) {
-    for (const [jid, owner] of this.current) if (owner === agent) this.schedule(jid, 0)
+    for (const [jid, owner] of this.current) if (owner === agent) {
+      this.blockedRescans.add(jid)
+      this.schedule(jid, 0)
+    }
   }
 
   private schedule(jid: string, delay = 1_600) {
@@ -731,37 +873,40 @@ export class OfficeHost {
     this.pumping.set(jid, pass)
     let retryAfter: number | undefined
     try {
-      let task = await this.engine.reconcile(jid)
+      const task = await this.engine.get(jid)
       const owner = this.current.get(jid)
-      if (owner) await this.controlling.get(owner.id)
-      let deliveryBlocker: string | undefined
-      if (owner && task.phase === 'active') {
-        task = await this.engine.dispatch(jid)
-        if (task.plan?.delivery) {
-          try { task = await this.engine.deliver(jid, task.revision) }
-          catch (error) {
-            if (!(error instanceof OfficeError) || error.code !== 'blocked') throw error
-            deliveryBlocker = error.message
-          }
-        }
-      }
-      if (owner?.status === 'idle' && this.current.get(jid) === owner && this.ctx.agents.get(owner.id) === owner) {
-        this.notify(owner, task, deliveryBlocker)
+      const mayLaunch = owner !== undefined && !this.controlling.has(owner.id)
+      const recheckBlocked = mayLaunch && this.blockedRescans.delete(jid)
+      this.engine.advance(task, mayLaunch, () => this.schedule(jid, 0), error => {
+        this.ctx.logger.warn('办公任务同步 %s：%s', jid, String(error))
+        this.schedule(jid, 2_200)
+      }, recheckBlocked)
+      const mayDeliver = mayLaunch && task.phase === 'active' && task.plan?.delivery
+      if (owner && mayDeliver) this.checkDelivery(owner, task)
+      else if (owner?.status === 'idle' && this.ctx.agents.get(owner.id) === owner) {
+        this.notify(owner, task)
       }
       const active = new Set(task.plan?.stepIds)
       let nextCheck = Infinity
       for (const step of task.steps) {
-        const state = step.attempts.at(-1)?.state
-        if (state === 'unknown') nextCheck = Math.min(nextCheck, 30_000)
-        else if (state === 'running' && step.spec.executor.kind === 'dsh') nextCheck = Math.min(nextCheck, 15_000)
-        else if (state === 'running' || state === 'claimed' || state === 'submitting'
-          || (task.phase === 'active' && active.has(step.id) && stepStatus(task, step) === 'ready')) nextCheck = Math.min(nextCheck, 2_200)
+        for (const attempt of step.attempts) {
+          const { state } = attempt
+          if (state === 'unknown' || state === 'conflicting') nextCheck = Math.min(nextCheck, 30_000)
+          else if (state === 'running' && attempt.dispatch.step.executor.kind === 'dsh') nextCheck = Math.min(nextCheck, 15_000)
+          else if (state === 'running' || state === 'accepted' || state === 'submitting'
+            || (owner && task.phase === 'active' && active.has(step.id) && state === 'claimed')) nextCheck = Math.min(nextCheck, 2_200)
+        }
+        if (owner && task.phase === 'active' && active.has(step.id) && stepStatus(task, step) === 'ready') {
+          nextCheck = Math.min(nextCheck, 2_200)
+        }
       }
-      if (task.phase === 'active' && task.receipts.some(receipt => receipt.status === 'pending' && this.ctx.agents.get(receipt.sessionId as SessionId))) {
+      if (task.receipts.some(receipt => receipt.status === 'pending'
+        && (receipt.presentationCommittedAt || (task.phase === 'active' && !receipt.supersededAt))
+        && this.ctx.agents.get(receipt.sessionId as SessionId))) {
         nextCheck = Math.min(nextCheck, 2_200)
       }
       if (Number.isFinite(nextCheck)) retryAfter = nextCheck
-      if (task.phase !== 'active' || (task.plan && retryAfter === undefined)
+      if (task.phase !== 'active' || (task.plan && retryAfter === undefined && !mayDeliver)
         || task.receipts.at(-1)?.status === 'presented'
         || task.steps.some(step => active.has(step.id) && step.attempts.at(-1)?.state === 'unknown')) {
         this.receiptWaits.get(jid)?.finish()
@@ -777,6 +922,29 @@ export class OfficeHost {
     }
   }
 
+  private checkDelivery(owner: Agent, task: OfficeTask) {
+    const jid = task.id
+    if (this.deliveryChecks.has(jid)) return
+    this.deliveryChecks.add(jid)
+    void this.engine.deliver(jid, task.revision).then(result => {
+      if (result.revision > task.revision) this.schedule(jid, 0)
+      if (result.receipts.at(-1)?.status === 'presented') this.receiptWaits.get(jid)?.finish()
+    }, async error => {
+      if (error instanceof OfficeError && error.code === 'blocked') {
+        const latest = await this.engine.get(jid)
+        if (latest.revision !== task.revision) this.schedule(jid, 0)
+        else if (owner.status === 'idle' && this.current.get(jid) === owner && this.ctx.agents.get(owner.id) === owner) {
+          this.notify(owner, latest, error.message)
+        }
+        return
+      }
+      throw error
+    }).catch(error => {
+      this.ctx.logger.warn('办公任务交付 %s：%s', jid, String(error))
+      this.schedule(jid, 2_200)
+    }).finally(() => this.deliveryChecks.delete(jid))
+  }
+
   private notify(agent: Agent, task: OfficeTask, deliveryBlocker?: string) {
     if (task.phase !== 'active') return
     if (!task.plan) {
@@ -784,11 +952,23 @@ export class OfficeHost {
       if (!this.hasMessage(agent, id)) agent.followup(officeMessage(id, `任务 ${task.id} 已接单，尚无计划。请根据原交办直接登记步骤和交付范围。`))
       return
     }
+    // A worker can ask for a specialist while other branches are still productive.
+    const requests = (task.workVersions ?? []).filter(entry => entry.requestHelp && entry.checkpointAvailable && !entry.conflictingFingerprints?.length
+      && task.plan!.stepIds.includes(entry.artifact.stepId))
+    for (const entry of requests) {
+      const id = 'office-help:' + sha256(JSON.stringify([task.id, entry.artifact.attemptId, entry.eventId]))
+      if (this.hasMessage(agent, id)) continue
+      agent.followup(officeMessage(id, `任务 ${task.id} 的步骤提交了协作请求。按原交办判断是否安排同图补证，使用该固定检查点。\n`
+        + JSON.stringify({ producer: entry.artifact.stepId, versionId: entry.id, key: entry.artifact.key,
+          question: entry.requestHelp, covered: entry.covered, pending: entry.pending })))
+    }
     // Delivery has its own idempotent wake-up for presenting the file card.
     if (task.plan.delivery && !deliveryBlocker) return
     const steps = task.steps.filter(step => task.plan!.stepIds.includes(step.id))
     const states = steps.map(step => stepStatus(task, step))
-    if (states.some(state => ['ready', 'claimed', 'running'].includes(state))) return
+    if (this.engine.isLaunching(task)) return
+    if (states.some(state => ['ready', 'claimed', 'submitting', 'accepted', 'running'].includes(state))) return
+    this.receiptWaits.get(task.id)?.finish()
     const evidence = steps.map((step, index) => [
       step.id, states[index], step.attempts.at(-1)?.dispatch.identity.attemptId, stepReason(task, step),
     ])
@@ -804,19 +984,67 @@ export class OfficeHost {
   }
 
   private async availability(dispatch: Dispatch) {
-    if (dispatch.step.executor.kind === 'bridge') return this.bridge.available(dispatch.step.executor.agentId)
+    const { executor, fileCapabilities } = dispatch.step
+    if (executor.kind === 'bridge') return this.bridge.eligibility(executor, dispatch.requiresCheckpoints, fileCapabilities)
     const owner = this.current.get(dispatch.identity.taskId)
-    return owner && this.ctx.agents.get(owner.id) === owner && owner.model.current()
-      ? { available: true } : { available: false, reason: '工作主会话或 DSH 模型当前不可用。' }
+    if (!owner || this.ctx.agents.get(owner.id) !== owner) return { available: false, reason: '工作主会话当前不可用。' }
+    const configuration = await this.native.eligibility(executor)
+    if (!configuration.available || !fileCapabilities?.length) return configuration
+    const fixed = fixedWorkerScope(dispatch)
+    const failed = (await this.probeFiles(fileCapabilities)).flatMap(({ capability, available, reason, tool }) => {
+      if (!available) return [`${capability}：${reason}`]
+      if (fixed && capability === 'pdf-text' && tool === 'pdftotext') return ['PDF 固定输入处理需要经过验证的 Python PDF 文本解析器。']
+      return []
+    })
+    return failed.length ? { available: false, reason: failed.join('；') } : configuration
   }
 
-  private async start(dispatch: Dispatch) {
+  private async inspectNative(dispatch: Dispatch): Promise<RunObservation> {
+    const observation = await this.native.inspect(dispatch)
+    if (observation.state !== 'failed' && observation.state !== 'succeeded' && observation.state !== 'cancelled') return observation
+    const sources = dispatch.step.baseViews ?? []
+    const diagnostics = await Promise.allSettled(sources.map(source => this.baseViews.diagnostics(dirname(dispatch.outputLocation), source)))
+    const verified = diagnostics.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    const sourceReadIssues = verified.flatMap(source => source.history)
+    if (!sourceReadIssues.length) return observation
+    const blocker = verified.find(source => source.blocker)?.blocker
+    if (observation.state === 'failed' && blocker) return {
+      ...observation, sourceReadIssues,
+      reason: `视图 ${blocker.viewId} 第 ${blocker.offset + 1} 条起：${blocker.message}（${blocker.code}）`,
+    }
+    return { ...observation, sourceReadIssues }
+  }
+
+  private probeFiles(capabilities: readonly FileCapability[]) {
+    return this.probes.checks(this.ctx.get('shell') as FileProbeShell | undefined, this.files.root, capabilities)
+  }
+
+  private async start(dispatch: Dispatch, accepted?: RunAcceptance) {
     const owner = this.current.get(dispatch.identity.taskId)
-    if (owner && this.controlling.has(owner.id)) return { state: 'not-started' as const, reason: '正在处理真人的暂停或停止指令。' }
+    if (owner && this.controlling.has(owner.id)) {
+      return { state: 'not-started' as const, reason: '正在处理真人的暂停或停止指令。', retryOnResume: true as const }
+    }
     let work
-    try { work = await this.files.prepare(dispatch) }
+    try { work = await this.files.prepare(dispatch, dispatch.step.executor.kind === 'dsh' && fixedWorkerScope(dispatch)) }
     catch (error) { return { state: 'not-started' as const, reason: error instanceof Error ? error.message : '无法准备步骤材料。' } }
-    if (dispatch.step.executor.kind === 'bridge') return this.bridge.start(dispatch, work)
+    if (dispatch.step.executor.kind === 'dsh' && dispatch.step.fileCapabilities?.length) {
+      const verified = await this.probeFiles(dispatch.step.fileCapabilities)
+      const failed = verified.find(result => !result.available)
+      if (failed) return { state: 'not-started' as const, reason: `${failed.capability}：${failed.reason}` }
+      work.fileCapabilities = verified.flatMap(({ evidenceId, capability, checkedAt, runtime, tool }) =>
+        evidenceId ? [{ evidenceId, capability, checkedAt, runtime, tool }] : [])
+      work.prompt += '\n本步骤可使用以下经 DSH Shell 样本检查的文件处理运行时。' + JSON.stringify(work.fileCapabilities)
+    }
+    if (dispatch.workFocus?.focusText) {
+      work.prompt += '\n真人最新指定的阶段优先范围。先给出对此范围有来源的成果，完整交付范围继续按步骤原要求。'
+        + '\n' + JSON.stringify({ userQuote: dispatch.workFocus.focusText, steps: dispatch.workFocus.focusStepIds })
+    }
+    if (dispatch.step.executor.kind === 'dsh' && dispatch.step.outputs.length && !dispatch.step.native) {
+      work.prompt += '\n若本步骤在终态前已产出可用的一批，可调用 step_update 登记固定文件、覆盖和出处，再继续运行。'
+        + '\n同一事件重试沿用 eventId；后续批次使用新 eventId。首次提交以 null 或下列已固定基准开始，续批采用 step_update 返回的当前版本。'
+        + '\n若更新同一工作文件，提交内容须保留前版已核范围。版本已固定后使用新的输出字节，可覆盖自己的工作目录暂存文件。'
+        + '\n派工时的基准：' + JSON.stringify(dispatch.workVersionBases ?? [])
+    }
     if (isFastTextReview(dispatch, work)) {
       const inspected = dispatch.reviewArtifacts[0]!
       const task = await this.core.load(dispatch.identity.taskId)
@@ -825,7 +1053,26 @@ export class OfficeHost {
         && attempt.artifacts.some(artifact => artifact.versionId === inspected.versionId && artifact.sha256 === inspected.sha256))
       if (producer?.actual) work.sourceRun = { provider: producer.actual.provider, runId: producer.actual.runId }
     }
-    return owner ? this.native.start(dispatch, work, owner) : { state: 'not-started' as const, reason: '工作主会话当前不可用。' }
+    const task = await this.engine.get(dispatch.identity.taskId)
+    if (!owner || this.current.get(task.id) !== owner || this.ctx.agents.get(owner.id) !== owner) {
+      return { state: 'not-started' as const, reason: '工作主会话当前不可用。' }
+    }
+    const current = task.steps.find(step => step.id === dispatch.identity.stepId)?.attempts.at(-1)
+    if (task.phase === 'paused' || this.controlling.has(owner.id)) {
+      return { state: 'not-started' as const, reason: '任务控制在材料准备期间变化，本次未提交给执行入口。', retryOnResume: true as const }
+    }
+    if (task.phase !== 'active' || !task.plan?.stepIds.includes(dispatch.identity.stepId)
+      || current?.dispatch.identity.attemptId !== dispatch.identity.attemptId || current.state !== 'submitting') {
+      return { state: 'not-started' as const, reason: '任务或计划在材料准备期间变化，本次未提交给执行入口。' }
+    }
+    if (dispatch.step.executor.kind === 'bridge') {
+      return this.bridge.start(dispatch, work, (actual, input) => this.recordCheckpoint(dispatch, actual, input), accepted)
+    }
+    if (dispatch.step.baseViews?.length) {
+      work.prompt += '\n以下飞书视图须用 step_read_base_view 逐批读取。按来源 ID 调用，reading 表示还有下一批，complete 表示已核完整，blocked 表示保留已核批次并披露缺口。用 step_read_base_rows 读取已核批次的行，用回执中的版本、行数、范围和来源路径作为证据。'
+        + '\n' + JSON.stringify(dispatch.step.baseViews.map(({ id, tableId, viewId, fieldIds, requiredSelect }) => ({ id, tableId, viewId, fieldIds, requiredSelect })))
+    }
+    return this.native.start(dispatch, work, owner)
   }
 
   private receiptMessage(receipt: DeliveryReceipt) { return 'office-delivery:' + receipt.id }
@@ -838,21 +1085,30 @@ export class OfficeHost {
     if (session?.events.some(event => event.type === 'deliverables/presented' && event.data.callId === id)) return id
   }
 
-  private async presentReceipt(receipt: DeliveryReceipt) {
+  private async presentReceipt(receipt: DeliveryReceipt, commit: () => Promise<void>) {
     const id = this.receiptMessage(receipt)
-    const agent = this.ctx.agents.get(receipt.sessionId as SessionId)
+    const sessionId = receipt.sessionId as SessionId
+    const existing = await this.findReceipt(receipt)
+    if (existing) return existing
+    const agent = this.ctx.agents.get(sessionId)
     if (!agent) throw new Error('交办对话尚未打开。回到原对话即可继续呈现同一版本。')
     const grade = receipt.mode === 'formal' ? '正式版' : '初稿'
     const review = receipt.reviews.map(item => item.verdict === 'pass' ? '通过' : item.verdict === 'revise' ? '需修改' : '缺项').join('、') || '未安排'
     const pending = receipt.reviews.flatMap(item => item.pending ?? []).join('；') || '无'
     const boundary = this.ctx.agents.turnBoundaryOf(agent.session)
     if (boundary.openTurnStartSeq === null) {
-      if (!this.hasMessage(agent, id)) {
-        agent.followup(officeMessage(id, `任务 ${receipt.taskId} 的${grade}达到交付条件，独立复核：${review}。待确认：${pending}。请先用 work_status 获取最新修订，再调用 work_deliver 将文件卡片呈现给用户。`))
+      const wakeId = receipt.presentationCommittedAt ? id + ':resume' : id
+      if (!this.hasMessage(agent, wakeId)) {
+        const prompt = receipt.presentationCommittedAt
+          ? `任务 ${receipt.taskId} 的${grade}已提交呈现，原对话尚未收到文件卡片。请用 work_status 获取最新修订，再用 work_deliver 恢复该回执。`
+          : `任务 ${receipt.taskId} 的${grade}达到交付条件，独立复核：${review}。待确认：${pending}。请先用 work_status 获取最新修订，再调用 work_deliver 将文件卡片呈现给用户。`
+        agent.followup(officeMessage(wakeId, prompt))
       }
       throw new Error('交付文件卡片等待原对话接收。')
     }
-    if (!(await this.findReceipt(receipt))) {
+    await commit()
+    if (this.ctx.agents.get(sessionId) !== agent) throw new Error('原对话已切换，等待重新接收该文件卡片。')
+    if (!agent.session.snapshotEvents().some(event => event.type === 'deliverables/presented' && event.data.callId === id)) {
       const current = this.ctx.agents.turnBoundaryOf(agent.session)
       if (current.openTurnStartSeq === null) throw new Error('交付文件卡片等待原对话接收。')
       agent.session.append('deliverables/presented', {
@@ -887,12 +1143,44 @@ export class OfficeHost {
     const bound = await this.core.session(sessionId)
     const task = bound && await this.core.load(bound.jid)
     if (!task || bound.projectId !== task.projectId) throw new Error('当前会话没有可打开的任务文件。')
-    const artifact = task.steps.flatMap(step => step.attempts.flatMap(attempt => attempt.artifacts)).find(item => item.versionId === id)
-    if (!artifact || !await this.files.check(artifact)) throw new Error('文件版本已变化或当前不可读取。')
+    const artifact = scopedEvidence(task, id)
+    if (!artifact) throw new Error('文件版本已变化或当前不可读取。')
     const controller = this.ctx.get('sessionController')
     if (!controller) throw new Error('当前桌面无法打开本地文件。')
-    await controller.openWorkspacePath({ path: artifact.location }, signal)
+    const workingVersion = task.workVersions?.some(version => version.disposition === 'published' && version.artifact.versionId === id)
+    let path = artifact.location
+    if (workingVersion) path = await this.files.openWorkVersion(artifact)
+    else if (!await this.files.check(artifact)) throw new Error('文件版本已变化或当前不可读取。')
+    signal.throwIfAborted()
+    await controller.openWorkspacePath({ path }, signal)
     return true
+  }
+
+  private async fastTextExecutor(requested?: StepSpec['executor']): Promise<StepSpec['executor'] | undefined> {
+    if (requested) return (await this.native.eligibility(requested)).available ? requested : undefined
+    const configs = await this.native.configurations()
+    // A short literal text job can use the only eligible model directly. With
+    // several models, the controller chooses explicitly through the normal plan.
+    if (configs.length !== 1) return
+    const [config] = configs
+    if (!config || /astra/iu.test(config.model)) return
+    const effort = config.reasoningEfforts.includes('low') ? 'low'
+      : config.reasoningEfforts.length === 1 ? config.reasoningEfforts[0] : undefined
+    if (effort) return { kind: 'dsh', provider: config.provider, model: config.model, reasoningEffort: effort }
+  }
+
+  private async recordCheckpoint(dispatch: Dispatch, actual: ActualRun, args: WorkCheckpointInput) {
+    // The executor may send its first batch before the launch acknowledgement is stored.
+    const running = await this.engine.report(dispatch.identity, { state: 'running', actual })
+    const task = await this.engine.reportCheckpoint(dispatch.identity, args)
+    const result = task.workVersions?.find(entry => entry.eventId === args.eventId && entry.artifact.attemptId === dispatch.identity.attemptId
+      && entry.artifact.stepId === dispatch.identity.stepId)
+    if (!result) throw new Error('检查点未登记，请用相同事件 ID 回查或重试。')
+    if (task.revision !== running.revision) this.schedule(task.id, 0)
+    return {
+      recorded: true, eventId: result.eventId, versionId: result.artifact.versionId, disposition: result.disposition,
+      reason: result.reason, currentWorkVersionId: currentWorkVersions(task).find(entry => sameOutput(entry.deliverable, result.deliverable))?.id ?? null,
+    }
   }
 
   workerTools(agent: Agent): ToolSpec[] {
@@ -900,16 +1188,40 @@ export class OfficeHost {
     if (!assignment) return []
     const fastWriter = Boolean(assignment.dispatch && isFastTextWrite(assignment.dispatch))
     const fastReviewer = Boolean(assignment.dispatch && isFastTextReview(assignment.dispatch, assignment.work))
+    const fixed = Boolean(assignment.dispatch && fixedWorkerScope(assignment.dispatch))
+    const ensureSourcesComplete = async () => {
+      for (const source of assignment.dispatch?.step.baseViews ?? []) {
+        if (!await this.baseViews.completed(assignment.work.cwd, source)) {
+          throw new Error(`来源 ${source.id} 的指定视图尚未完整核验。已核批次可先用 step_update 登记，不能作为步骤的完整结果。`)
+        }
+      }
+    }
     const entries: ToolSpec[] = [
       tool('step_inputs', '读取本步骤已固定的输入清单。', z.object({}).strict(), () => assignment.work.inputs),
-      tool('step_read', '快速查看已固定输入。文本返回正文，大文件和二进制返回路径与摘要，可再用文件工具或命令处理。', z.object({ path: z.string().min(1) }).strict(), async args => {
-        const preview = await this.files.workerInputPreview(assignment.work, args.path)
+      tool('step_read', '读取固定输入的文本。大型文本可从 lineOffset 起读取若干行，Office 文件使用相应文件处理工具。', z.object({
+        path: z.string().min(1), lineOffset: z.number().int().nonnegative().optional(), lineLimit: z.number().int().min(1).max(1000).optional(),
+      }).strict(), async args => {
+        const paged = args.lineOffset !== undefined || args.lineLimit !== undefined
+        const preview = paged ? await this.files.workerInputPreview(assignment.work, args.path, officeInputLimit)
+          : await this.files.workerInputPreview(assignment.work, args.path)
         const metadata = { byteLength: preview.byteLength, sha256: preview.sha256 }
         if (!preview.bytes || preview.bytes.includes(0) || !isUtf8(preview.bytes)) {
-          return { ...metadata, path: args.path, hint: '请在当前工作目录用文件工具或命令分段读取或解析原件。' }
+          return { ...metadata, path: args.path, hint: fixed
+            ? '大型 UTF-8 文本请按行分段读取，Office 或 PDF 文件请使用 step_office_read。'
+            : '如果已获权，可在当前工作目录用文件工具或命令分段读取或解析原件。' }
+        }
+        const text = new TextDecoder().decode(preview.bytes)
+        if (paged) {
+          const offset = args.lineOffset ?? 0
+          const lines = text.split(/\r?\n/u)
+          if (lines.at(-1) === '') lines.pop()
+          const selected = lines.slice(offset, offset + (args.lineLimit ?? 100)).join('\n')
+          const next = offset + (args.lineLimit ?? 100)
+          if (Buffer.byteLength(selected) > 96_000) throw new Error('文本预览过长，请减少单次行数。')
+          return { ...metadata, text: selected, lineOffset: offset, nextLineOffset: next < lines.length ? next : null }
         }
         return {
-          text: new TextDecoder().decode(preview.bytes), ...metadata,
+          text, ...metadata,
           utf8Bom: preview.bytes[0] === 0xef && preview.bytes[1] === 0xbb && preview.bytes[2] === 0xbf,
         }
       }),
@@ -925,8 +1237,10 @@ export class OfficeHost {
           throw new Error(`step_write 只能保存 UTF-8 文本。请用文件工具或命令生成 outputs/${filename}，再用 step_submit 提交。`)
         }
         const bytes = Buffer.from(args.text)
+        const complete = fastWriter || (args.finish && assignment.dispatch.step.outputs.length === 1 && !assignment.dispatch.reviewArtifacts.length)
+        if (complete) await ensureSourcesComplete()
         await pinFile(join(assignment.dispatch.outputLocation, filename), bytes)
-        if (fastWriter || (args.finish && assignment.dispatch.step.outputs.length === 1 && !assignment.dispatch.reviewArtifacts.length)) {
+        if (complete) {
           const stored = await readRegularFile(join(assignment.dispatch.outputLocation, filename), assignment.dispatch.outputLocation)
           if (!stored.equals(bytes)) throw new Error('写后回读与提交的字节不同。')
           await this.files.workerReport(assignment.dispatch, {
@@ -938,10 +1252,69 @@ export class OfficeHost {
         return { key: args.key, location: filename }
       }),
       tool('step_submit', '提交当前步骤结果、产物或结构化独立复核。', workerReport, async args => {
+        await ensureSourcesComplete()
         await this.files.workerReport(assignment.dispatch, args)
         return { recorded: true }
       }),
     ]
+    if (assignment.dispatch?.step.baseViews?.length && !fastWriter && !fastReviewer) {
+      const registeredSource = (sourceId: string) => {
+        const { dispatch } = assignment
+        if (this.ctx.agents.get(agent.id) !== agent || this.native.worker(agent)?.dispatch !== dispatch) {
+          throw new Error('该步骤执行会话已失去当前授权。')
+        }
+        const source = dispatch.step.baseViews?.find(view => view.id === sourceId)
+        if (!source) throw new Error('该飞书视图未在本步骤登记。')
+        return source
+      }
+      entries.push(
+        tool('step_read_base_view', '读取本步骤已登记飞书视图的下一批，保存范围、修订和校验回执。', z.object({ sourceId: key }).strict(),
+          ({ sourceId }, signal) => this.baseViews.read(assignment.work.cwd, registeredSource(sourceId), signal)),
+        tool('step_read_base_rows', '从已验证的飞书视图批次读取行。offset 使用该批的查询起点，start 是批内从零计数的行号。', z.object({
+          sourceId: key, offset: z.number().int().nonnegative(), start: z.number().int().nonnegative().default(0),
+          limit: z.number().int().min(1).max(100).default(30),
+        }).strict(), ({ sourceId, offset, start, limit }) => this.baseViews.preview(assignment.work.cwd, registeredSource(sourceId), offset, start, limit)),
+      )
+    }
+    if (fixed && !fastWriter && !fastReviewer && assignment.dispatch) {
+      const { dispatch, work } = assignment
+      const runtime = (capability: FileCapability) => work.fileCapabilities?.find(item => item.capability === capability)?.runtime
+      if (work.inputs.some(input => /\.(?:xlsx|docx|pdf)$/iu.test(input.path))) entries.push(
+        tool('step_office_read', '分页读取清单内已固定的 XLSX、DOCX 或 PDF。扫描页可用 ocr.page 指定页码并选择语言；返回原件哈希和实际读取回执。', inspectOffice,
+          async ({ path, ...options }, signal) => {
+            const format = extname(path).slice(1).toLowerCase()
+            if (format !== 'xlsx' && format !== 'docx' && format !== 'pdf') throw new Error('支持的输入为 XLSX、DOCX 和带文本层的 PDF。')
+            const input = await this.files.workerInputPreview(work, path, officeInputLimit)
+            if (!input.bytes) throw new Error('输入文件超出固定处理入口可读范围。')
+            const capability = format === 'xlsx' ? 'xlsx-read-write' : format === 'docx' ? 'docx-read' : options.ocr ? 'pdf-ocr' : 'pdf-text'
+            return { sha256: input.sha256, result: await readScopedOffice(format, input.bytes, options, signal, runtime(capability)) }
+          }),
+      )
+      if (dispatch.step.outputs.some(output => output.kind === 'file' && /\.xlsx$/iu.test(output.filename ?? ''))) entries.push(
+        tool('step_workbook_write', '把工作表和单元格值生成到约定的 XLSX 产物，随后调用 step_submit。', buildWorkbook,
+          async ({ key, sheets }, signal) => {
+            const output = dispatch.step.outputs.find(spec => spec.key === key)
+            if (output?.kind !== 'file' || !output.filename || !/\.xlsx$/iu.test(output.filename)) throw new Error('此步骤没有约定该 XLSX 文件。')
+            const filename = leaf(output.filename)
+            const bytes = await writeScopedWorkbook(sheets, signal, runtime('xlsx-read-write'))
+            signal.throwIfAborted()
+            await pinFile(join(dispatch.outputLocation, filename), bytes)
+            return { key, location: filename, sha256: sha256(bytes) }
+          }),
+      )
+    }
+    if (assignment.dispatch?.step.outputs.length && !fastWriter) entries.push(
+      tool('step_update', '登记本次实际运行的一个可用批次并继续执行。使用当前约定的输出 key，逐项填写已核范围、实际证据和剩余缺口。确需其他执行者补证时以 requestHelp 写明要解决的问题，主控可即时另派。输出 file 时填写 outputs 内的文件名。', workCheckpoint, async (args, signal) => {
+        const { dispatch } = assignment
+        if (this.ctx.agents.get(agent.id) !== agent || this.native.worker(agent)?.dispatch !== dispatch) {
+          throw new Error('该步骤执行会话已失去当前授权。')
+        }
+        const actual = await this.native.configurationEvidence(agent, dispatch)
+        if (!actual || actual.runId !== agent.id) throw new Error('本次真实运行及其模型配置等待核验。')
+        signal.throwIfAborted()
+        return this.recordCheckpoint(dispatch, actual, args)
+      }),
+    )
     if (fastReviewer) {
       const input = assignment.work.inputs[0]!
       const read = entries.find(entry => entry.name === 'step_read')!
@@ -983,7 +1356,8 @@ export class OfficeHost {
           return opened
         }
         const file = { stepId: 'write', key: 'file' }
-        const executor = { kind: 'dsh' as const }
+        const executor = await this.fastTextExecutor(formalText.executor)
+        if (!executor) return { ...opened, nextAction: '用 work_agents 选择本步骤的显式模型及推理强度，再用 work_plan 排程。' }
         await this.engine.savePlan(task.id, task.revision, {
           reason: '制作单个文本文件，独立复核后正式交付。',
           steps: [
@@ -1009,7 +1383,61 @@ export class OfficeHost {
       }),
       tool('work_status', '查看本会话绑定任务的材料元数据、计划、实际运行、独立复核与交付回执。', z.object({ jid: jidSchema }).strict(),
         async ({ jid }) => this.describe(await this.scoped(agent, jid))),
-      tool('work_agents', '查看当前可派工的本地代理和协议。', z.object({}).strict(), () => this.bridge.list()),
+      tool('work_agents', '查看 DSH 可显式使用的模型和推理强度，以及 Bridge 代理和连接状态。按需传 fileCapabilities 用真实样本核对本地文件处理。', z.object({
+        fileCapabilities: z.array(z.enum(fileCapabilities)).min(1).max(fileCapabilities.length).optional(),
+      }).strict(), async args => {
+        const [dsh, bridge, checks] = await Promise.all([this.native.configurations(), this.bridge.list(),
+          args.fileCapabilities?.length ? this.probeFiles(args.fileCapabilities) : undefined])
+        return { dsh, bridge, ...(checks ? { dshFileCapabilities: checks } : {}) }
+      }),
+      tool('work_evidence', '读取本任务中单个已登记的固定版本。文本最多预览 24000 字节，其他文件返回摘要和版本。用于组织复核和决定补证。', z.object({
+        jid: jidSchema, versionId, range: z.object({
+          start: z.number().int().nonnegative(), length: z.number().int().min(1).max(24_000),
+        }).strict().optional(),
+      }).strict(), async (args, signal) => {
+        const task = await this.scoped(agent, args.jid)
+        const artifact = scopedEvidence(task, args.versionId)
+        if (!artifact) throw new Error('当前任务没有这个已登记版本。')
+        signal.throwIfAborted()
+        const preview = await this.files.artifactPreview(artifact, args.range?.length, args.range?.start)
+        return {
+          name: basename(artifact.location), versionId: artifact.versionId, sha256: preview.sha256, byteLength: preview.byteLength,
+          range: args.range && { start: args.range.start, length: preview.bytes?.length ?? 0 },
+          text: preview.bytes && !preview.bytes.includes(0) && isUtf8(preview.bytes) ? new TextDecoder().decode(preview.bytes) : undefined,
+        }
+      }),
+      tool('work_check', '对本任务已登记版本执行固定检查。结果列出规则、版本、哈希与判断。', z.object({
+        jid: jidSchema, versionId, rule: z.enum(['registered-bytes', 'nonempty']),
+      }).strict(), async (args, signal) => {
+        const task = await this.scoped(agent, args.jid)
+        const artifact = scopedEvidence(task, args.versionId)
+        if (!artifact) throw new Error('当前任务没有这个已登记版本。')
+        signal.throwIfAborted()
+        try {
+          const { sha256, byteLength } = await this.files.artifactPreview(artifact, 0)
+          const passed = args.rule === 'registered-bytes' || byteLength > 0
+          return { rule: args.rule, versionId: artifact.versionId, sha256, byteLength, passed,
+            reason: passed ? undefined : '登记文件为空。' }
+        } catch {
+          return { rule: args.rule, versionId: artifact.versionId, expectedSha256: artifact.sha256, passed: false,
+            reason: '已登记文件无法读取或内容校验失败。' }
+        }
+      }),
+      tool('work_priority', '依据最新真人指令调整当前交付项的优先级。填写真人原话和现有交付项引用。同一交付项内要优先一部分，添加当前计划的相关逻辑步骤 ID。只有真人要求取消优先时传 null。', z.object({
+        jid: jidSchema, deliverable: ref.nullable(), userQuote: short, focusStepIds: z.array(key).min(1).max(100).optional(),
+      }).strict(), async ({ jid, deliverable, userQuote, focusStepIds }) => {
+        const task = await this.scoped(agent, jid)
+        const { latest, log } = await this.human(agent)
+        if ((log.pending && log.pending.requestId !== task.requestId) || !latest.text.includes(userQuote)
+          || asksAboutPriority(latest.text) || (deliverable ? !changesPriority(userQuote) || clearsPriority(userQuote) : !clearsPriority(userQuote))) {
+          throw new Error('调整交付优先级需要当前任务在原对话的明确真人指令。')
+        }
+        const eventId = sha256(['office-priority', agent.id, latest.id].join('\0'))
+        const focus = deliverable && focusStepIds ? { focusStepIds, focusText: userQuote } : undefined
+        const changed = await this.mutate(jid, current => this.engine.setPriority(jid, current.revision, deliverable, eventId, focus))
+        this.track(agent, jid)
+        return this.describe(changed)
+      }),
       tool('work_materials', '登记当前任务使用的材料。路径材料可直接提供允许目录内的绝对路径。用 replace 传被真人授权替换的旧材料 ID。', z.object({
         jid: jidSchema, items: z.array(material).min(1), reason: short,
       }).strict(), async ({ jid, items, reason }) => {
@@ -1048,12 +1476,20 @@ export class OfficeHost {
         this.track(agent, jid)
         return this.describe(next)
       }),
-      tool('work_plan', '保存完整计划。active 任务自动执行就绪步骤。正式交付须另派复核步骤，用 review 指向每个待交付产物的 stepId、key。修改计划时复制 work_status 的 plan.steps 中保留的步骤。只改交付范围时省略 steps。', plan, async args => {
+      tool('work_plan', '保存完整计划。active 任务自动执行就绪步骤。inputs 可列固定输入引用或使用 all-dependency-outputs，纯顺序边填 orderOnlyDependencies。正式交付用 review 绑定交付产物，用 delivery.coverage 固定必要业务覆盖及其证据。局部改图只传 edit.basePlanRevision 和 edit.steps，由宿主保留其余步骤。只改交付范围时省略 steps。', plan, async args => {
         const task = await this.scoped(agent, args.jid)
         const current = task.plan?.stepIds.map(id => task.steps.find(step => step.id === id)!.spec)
-        let steps: StepSpec[] | undefined = args.steps ?? current
+        if (args.edit && (args.steps || !current || task.plan?.revision !== args.edit.basePlanRevision)) {
+          throw new Error('局部改图需要当前计划版本和 edit.steps。请回读 plan 后只填写需要新增或更改的步骤。')
+        }
+        const edits = args.edit && new Map(args.edit.steps.map(item => [item.id, item]))
+        if (edits && edits.size !== args.edit!.steps.length) throw new Error('同一局部改动中的步骤标识重复。')
+        const proposed = edits && current
+          ? [...current.map(item => edits.get(item.id) ?? item), ...args.edit!.steps.filter(item => !current.some(old => old.id === item.id))]
+          : args.steps
+        let steps: StepSpec[] | undefined = proposed ? resolvePlanInputs(proposed, current) : current
         if (!steps) throw new Error('首次计划需要提供实际步骤。')
-        if (args.steps?.some(step => step.review?.length)) {
+        if ((args.edit?.steps ?? args.steps)?.some(step => step.review?.length)) {
           const { latest, log } = await this.human(agent)
           if (log.pending && log.pending.requestId !== task.requestId) throw new Error('另一项交办仍待确认，先明确本次复核的任务。')
           const requirement = [latest.text.trim(), ...(latest.answers ?? []).filter(a => a.values.length &&
@@ -1078,7 +1514,11 @@ export class OfficeHost {
           const trusted = current?.find(previous => previous.id === step.id && previous.native && sameTrustedStep(previous, step))
           return trusted ? { ...step, native: trusted.native } : step
         })
-        const modified = await this.engine.savePlan(args.jid, args.revision, { steps, reason: args.reason, delivery: args.delivery })
+        const input = { steps, reason: args.reason, delivery: args.delivery, clearDelivery: args.clearDelivery }
+        const modified = args.edit ? await this.mutate(args.jid, latest => {
+          if (latest.plan?.revision !== args.edit!.basePlanRevision) throw new Error('计划已被修订，请回读当前计划后重新判断局部改动。')
+          return this.engine.savePlan(args.jid, latest.revision, input)
+        }) : await this.engine.savePlan(args.jid, args.revision, input)
         this.track(agent, args.jid)
         return this.describe(modified)
       }),
@@ -1102,11 +1542,21 @@ export class OfficeHost {
         this.track(agent, jid)
         return this.describe(task)
       }),
+      tool('work_reassign', '只改派一个尚未认领、尚未提交、已确认失败或取消的步骤。传图中的实际步骤版本 ID；有账本尝试时同时传尝试 ID。已经提交且运行未确认的步骤应先对账。', z.object({
+        jid: jidSchema, revision, stepId: short, attemptId: short.optional(), executor, reason: short,
+      }).strict(), async ({ jid, revision, ...args }) => {
+        await this.scoped(agent, jid)
+        const changed = await this.engine.reassignStep(jid, revision, args)
+        this.track(agent, jid)
+        return this.describe(changed)
+      }),
       tool('work_deliver', '按保存的交付级别与产物范围，在原工作对话呈现经过校验的本地文件。', z.object({
         jid: jidSchema, revision,
       }).strict(), async ({ jid, revision }) => {
-        await this.scoped(agent, jid)
-        const task = await this.engine.deliver(jid, revision)
+        const current = await this.scoped(agent, jid)
+        const recoverable = current.receipts.some(receipt => receipt.sessionId === agent.id
+          && receipt.status === 'pending' && receipt.presentationCommittedAt)
+        const task = recoverable ? await this.engine.recoverDelivery(jid) : await this.engine.deliver(jid, revision)
         this.track(agent, jid)
         return this.describe(task)
       }),

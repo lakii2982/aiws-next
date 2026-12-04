@@ -1,20 +1,89 @@
 import { execFile, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { homedir } from 'node:os'
-import { access, mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
+import { bundledBridge } from './components.ts'
+import { mkdir, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { z } from 'zod'
 import packageMetadata from '../../package.json' with { type: 'json' }
 import type { OfficeAgent } from '../office-client/contract.ts'
-import type { ActualRun, Dispatch, RunObservation } from './engine.ts'
-import type { OfficeFiles, WorkPackage } from './files.ts'
-import { workerReport } from './report.ts'
+import type { ActualRun, Dispatch, RunAcceptance, RunObservation, StepSpec, WorkCheckpointInput } from './engine.ts'
+import { pinFile, sha256, type OfficeFiles, type WorkPackage } from './files.ts'
+import { fileCapabilities, type FileCapability } from './file-capabilities.ts'
+import { workCheckpoint, workerReport } from './report.ts'
 
 interface RpcResponse { id?: number; result?: unknown; error?: { message?: string } }
-interface BridgeAgent { agent: string; label: string; available: boolean; binary?: string; protocol?: string; strengths?: string; version?: string }
+interface BridgeAgent {
+  agent: string; label: string; available: boolean; binary?: string; protocol?: string; strengths?: string; version?: string
+  exact_configuration?: unknown
+  file_capabilities?: unknown
+}
 const runCli = promisify(execFile)
 const bridgeClient = { name: packageMetadata.name, version: packageMetadata.version }
-const legacyBridge = join(homedir(), '.codex/plugins/cache/agent-bridge-local/agent-bridge/0.6.0/server/bridge.mjs')
+
+const identifier = z.string().min(1).max(200).refine(value => value === value.trim())
+const requestedModel = z.object({ provider: identifier, model: identifier, reasoning_effort: identifier })
+const exactConfiguration = z.object({
+  version: z.literal(1), fail_closed: z.literal(true), configurations: z.array(requestedModel), checkpoints: z.literal(1).optional(),
+})
+const evidenceId = z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,127}$/iu)
+const fileCapabilityReceipt = z.object({
+  capability: z.enum(fileCapabilities), verified: z.literal(true), evidence_id: evidenceId,
+})
+const requestId = z.string().regex(/^[a-f0-9]{64}$/u)
+const runId = /^t_[a-z0-9_]{1,128}$/iu
+const configurationReceipt = requestedModel.extend({
+  version: z.literal(1), request_id: requestId,
+  protocol: z.enum(['acp', 'exec', 'codex-app-server']), verified: z.literal(true), defaulted: z.literal(false),
+  evidence_id: evidenceId, checkpoints: z.literal(1).optional(),
+  verified_at: z.iso.datetime().optional(), verification_stage: z.literal('before_prompt').optional(),
+})
+const safeModelId = z.string().regex(/^[a-z0-9][a-z0-9._:/-]{0,127}$/iu)
+const configurationChangeBase = z.object({ request_id: requestId, observed_at: z.iso.datetime(),
+  from_model: safeModelId.optional(), to_model: safeModelId.optional(),
+})
+const configurationChangeReceipt = z.discriminatedUnion('kind', [
+  configurationChangeBase.extend({ kind: z.literal('model_rerouted') }),
+  configurationChangeBase.extend({ kind: z.literal('settings_changed'),
+    changed_fields: z.array(z.enum(['model', 'provider', 'reasoning_effort'])).min(1).max(3),
+  }),
+])
+const checkpointReport = z.object({
+  version: z.literal(1), run_id: z.string().regex(runId), request_id: requestId, evidence_id: evidenceId, checkpoint: workCheckpoint,
+}).strict()
+const checkpointFile = /^office-checkpoint-([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})\.json$/u
+const checkpointReceiptPrefix = 'office-checkpoint-receipt-'
+const executionStates = new Set(['running', 'succeeded', 'failed', 'error', 'timeout', 'canceled', 'cancelled'])
+
+type CheckpointConsumer = (actual: ActualRun, input: WorkCheckpointInput) => Promise<{
+  eventId: string; versionId: string; disposition: 'candidate' | 'published'; reason?: string
+}>
+
+function advertisedCapabilities(agent?: BridgeAgent) {
+  const capability = exactConfiguration.safeParse(agent?.exact_configuration)
+  if (!capability.success) return { configurations: [], checkpoints: undefined }
+  const { configurations, checkpoints } = capability.data
+  return { configurations: configurations.filter(configuration => !/astra/iu.test(configuration.model)), checkpoints }
+}
+
+function checkedFiles(agent?: BridgeAgent) {
+  const results = z.array(fileCapabilityReceipt).max(fileCapabilities.length).safeParse(agent?.file_capabilities)
+  return results.success ? results.data : []
+}
+
+function modelRequest(executor: StepSpec['executor']) {
+  const parsed = requestedModel.safeParse({ provider: executor.provider, model: executor.model, reasoning_effort: executor.reasoningEffort })
+  if (parsed.success && !/astra/iu.test(parsed.data.model)) return parsed.data
+}
+
+function sameConfiguration(a: z.infer<typeof requestedModel>, b: z.infer<typeof requestedModel>) {
+  return a.provider === b.provider && a.model === b.model && a.reasoning_effort === b.reasoning_effort
+}
+
+function configurationRequestId(dispatch: Dispatch) {
+  const { identity, step } = dispatch
+  return sha256(JSON.stringify([identity.taskId, identity.stepId, identity.attemptId, step.executor.agentId, modelRequest(step.executor)]))
+}
 
 type StdioRpc = {
   send(packet: object): void
@@ -77,23 +146,30 @@ async function usingStdioRpc<T>(
   }
 }
 
-async function bridgeCall(server: string, tool: string, input: object, env: NodeJS.ProcessEnv) {
+type BridgeTool = (tool: string, input: object) => Promise<Record<string, unknown>>
+
+async function bridgeSession<T>(server: string, env: NodeJS.ProcessEnv, operation: (call: BridgeTool) => Promise<T>) {
   // Electron can expose its GUI binary as process.execPath. Its run-as-Node
   // mode uses the same runtime and keeps server and detached runner headless.
   try {
     return await usingStdioRpc(process.execPath, [server], { ...env, ELECTRON_RUN_AS_NODE: '1' }, async ({ send, response }) => {
       await response('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: bridgeClient })
       send({ method: 'notifications/initialized' })
-      const result = await response('tools/call', { name: tool, arguments: input }) as { content: { type: string; text?: string }[]; isError?: boolean }
-      const value = result?.content.find(item => item.type === 'text')?.text
-      // Provider errors can carry the submitted prompt or credential paths.
-      if (!value || result.isError) throw new Error(value || 'Agent Bridge 未确认请求结果')
-      return JSON.parse(value) as Record<string, unknown>
+      return operation(async (tool, input) => {
+        const result = await response('tools/call', { name: tool, arguments: input }) as { content: { type: string; text?: string }[]; isError?: boolean }
+        const value = result?.content?.find(item => item.type === 'text')?.text
+        // Provider errors can carry the submitted prompt or credential paths.
+        if (!value || result.isError) throw new Error(value || 'Agent Bridge 未确认请求结果')
+        return JSON.parse(value) as Record<string, unknown>
+      })
     })
   } catch (error) {
     throw safeBridgeError(error)
   }
 }
+
+const bridgeCall = (server: string, tool: string, input: object, env: NodeJS.ProcessEnv) =>
+  bridgeSession(server, env, call => call(tool, input))
 
 export interface SettingState {
   enabled: string[]
@@ -105,7 +181,7 @@ type SettingAccess = {
 }
 
 function bridgeProtocol(value: unknown) {
-  return value === 'acp' ? 'ACP' : value === 'exec' ? '官方 CLI' : undefined
+  return value === 'acp' ? 'ACP' : value === 'exec' ? '官方 CLI' : value === 'codex-app-server' ? 'Codex App Server' : undefined
 }
 
 const acpArguments: Record<string, string[]> = {
@@ -123,27 +199,23 @@ function completedFailure(agent: string, result: unknown): string {
   return `代理运行失败（${agent}）；请检查该 CLI 的本地诊断信息后重试或改派。`
 }
 
+function configurationChangeReason(change: z.infer<typeof configurationChangeReceipt>): string {
+  const models = change.from_model && change.to_model ? `（${change.from_model} → ${change.to_model}）` : ''
+  if (change.kind === 'model_rerouted') return `Codex 报告本次运行发生模型改道${models}。`
+  const labels = { model: '模型', provider: '服务方', reasoning_effort: '推理强度' }
+  return `Codex 报告本次运行的${[...new Set(change.changed_fields)].map(field => labels[field]).join('、')}发生变化${models}。`
+}
+
 export class OfficeBridge {
   private agents: BridgeAgent[] = []
   private refreshedAt = 0
   private readonly probes = new Map<string, Promise<true>>()
-  // An explicit plugin setting wins over the environment, then an installed
-  // local Agent Bridge is used for backwards compatibility.
-  constructor(readonly files: OfficeFiles, private readonly settings: SettingAccess, private readonly server = process.env.AIWS_AGENT_BRIDGE_SERVER) {}
-
-  private async bridgeServer(): Promise<string> {
-    if (this.server) return this.server
-    try {
-      await access(legacyBridge)
-      return legacyBridge
-    } catch {
-      throw new Error('未配置或未检测到 Agent Bridge；请设置 bridgeServer 或 AIWS_AGENT_BRIDGE_SERVER。')
-    }
-  }
+  constructor(readonly files: OfficeFiles, private readonly settings: SettingAccess,
+    private readonly server = bundledBridge) {}
 
   private async discovery(probe = false) {
     if (!probe && Date.now() - this.refreshedAt < 8_000) return this.agents
-    const result = await bridgeCall(await this.bridgeServer(), 'list_agents', { probe }, {
+    const result = await bridgeCall(this.server, 'list_agents', { probe }, {
       ...process.env, AGENT_BRIDGE_HOME: join(this.files.root, 'bridge-discovery'),
       AGENT_BRIDGE_WORK: join(this.files.root, 'bridge-discovery', 'work'),
     })
@@ -162,9 +234,17 @@ export class OfficeBridge {
       available: available && agent.available,
       preferredProtocol: bridgeProtocol(agent.protocol), protocol: state.checks[agent.agent]?.protocol,
       capabilities: agent.strengths ? [agent.strengths] : [], check: state.checks[agent.agent],
+      executionConfigurations: advertisedCapabilities(agent).configurations.map(config => ({
+        provider: config.provider, model: config.model, reasoningEffort: config.reasoning_effort,
+      })),
+      checkpoints: advertisedCapabilities(agent).checkpoints,
+      fileCapabilities: available && agent.available ? checkedFiles(agent).map(item => ({
+        capability: item.capability, evidenceId: item.evidence_id,
+      })) : [],
     }]))
     for (const id of state.enabled) {
-      if (!rows.has(id)) rows.set(id, { id, name: id, enabled: true, available: false, preferredProtocol: undefined, protocol: state.checks[id]?.protocol, capabilities: [], check: state.checks[id] })
+      if (!rows.has(id)) rows.set(id, { id, name: id, enabled: true, available: false, preferredProtocol: undefined,
+        protocol: state.checks[id]?.protocol, capabilities: [], check: state.checks[id], executionConfigurations: [], checkpoints: undefined, fileCapabilities: [] })
     }
     return [...rows.values()]
   }
@@ -243,51 +323,146 @@ export class OfficeBridge {
     }
   }
 
-  async start(dispatch: Dispatch, work: WorkPackage): Promise<RunObservation> {
-    const eligibility = await this.available(dispatch.step.executor.agentId)
+  async eligibility(executor: StepSpec['executor'], requiresCheckpoints = false, requiredFiles: readonly FileCapability[] = []) {
+    const where = await this.available(executor.agentId)
+    if (!where.available) return where
+    const requested = modelRequest(executor)
+    if (!requested) return { available: false, reason: 'Bridge 派工需要明确指定非 Astra 服务方、模型和推理强度。' }
+    const agent = (await this.discovery()).find(item => item.agent === executor.agentId)
+    const { configurations: options, checkpoints } = advertisedCapabilities(agent)
+    if (!options.length) return { available: false, reason: '当前 Agent Bridge 缺少对实际模型与推理强度的确认，请改派到有执行凭证的入口。' }
+    if (requiresCheckpoints && checkpoints !== 1) {
+      return { available: false, reason: '当前 Bridge 代理没有声明支持在途检查点，此步骤的下游需要可核验的批次回报。' }
+    }
+    const files = checkedFiles(agent)
+    const missing = requiredFiles.filter(required => !files.some(item => item.capability === required))
+    if (missing.length) return { available: false, reason: `当前 Bridge 代理未提供 ${missing.join('、')} 的实样能力凭证。` }
+    return options.some(config => sameConfiguration(requested, config)) ? { available: true }
+      : { available: false, reason: 'Bridge 代理未声明支持该服务方、模型和推理强度的组合。' }
+  }
+
+  private async runs(dispatch: Dispatch) {
+    const root = this.stateEnv(this.files.attempt(dispatch.identity)).AGENT_BRIDGE_HOME
+    const directory = join(root, 'tasks')
+    try {
+      if (await realpath(directory) !== directory) throw new Error('Bridge 运行账本目录已重定向')
+      return (await readdir(directory, { withFileTypes: true })).filter(entry => entry.isDirectory() && runId.test(entry.name)).map(entry => entry.name)
+    }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw error
+    }
+  }
+
+  async start(dispatch: Dispatch, work: WorkPackage, onCheckpoint?: CheckpointConsumer, accepted?: RunAcceptance): Promise<RunObservation> {
+    const previous = await this.runs(dispatch)
+    if (previous.length) return this.inspect(dispatch, undefined, onCheckpoint)
+    const eligibility = await this.eligibility(dispatch.step.executor, dispatch.requiresCheckpoints, dispatch.step.fileCapabilities)
     if (!eligibility.available) return { state: 'not-started', reason: eligibility.reason }
-    const agent = this.agents.find(item => item.agent === dispatch.step.executor.agentId)
-    if (!agent) return { state: 'not-started', reason: '未找到计划中的代理' }
+    const agentId = dispatch.step.executor.agentId!
+    const requested = modelRequest(dispatch.step.executor)!
+    const requestId = configurationRequestId(dispatch)
     const directory = this.files.attempt(dispatch.identity)
+    if (work.cwd !== dirname(dispatch.outputLocation)) return { state: 'not-started', reason: 'Bridge 工作包与派工目录不一致。' }
     // Each attempt has its own Bridge task registry. No other request writes
     // into it. A lost response can be reconciled by its sole persisted run ID.
+    try { await mkdir(join(directory, 'bridge-submitted'), { mode: 0o700 }) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return this.inspect(dispatch, undefined, onCheckpoint)
+      throw error
+    }
     let result: Record<string, unknown>
+    let fileEvidence: ActualRun['fileCapabilities']
     try {
-      result = await bridgeCall(await this.bridgeServer(), 'delegate_task', {
-        agent: agent.agent, cwd: work.cwd, title: 'AI Workspace · ' + dispatch.step.title,
-        prompt: work.prompt + '\n即使只有文本或复核结论，也请把结果 JSON 写入 outputs/step-result.json。', timeout_ms: 900_000,
-      }, this.stateEnv(directory))
+      result = await bridgeSession(this.server, this.stateEnv(directory), async call => {
+        // Confirm the same adapter process that receives the business prompt still opts in.
+        const current = await call('list_agents', { probe: false })
+        const selected = Array.isArray(current.agents) ? (current.agents as BridgeAgent[]).find(item => item.agent === agentId && item.available) : undefined
+        const { configurations, checkpoints } = advertisedCapabilities(selected)
+        if (!configurations.some(config => sameConfiguration(requested, config)) || (dispatch.requiresCheckpoints && checkpoints !== 1)) {
+          return { status: 'not_started', code: 'configuration_rejected', request_id: requestId }
+        }
+        const verifiedFiles = checkedFiles(selected)
+        const missing = dispatch.step.fileCapabilities?.filter(required => !verifiedFiles.some(item => item.capability === required))
+        if (missing?.length) {
+          return { status: 'not_started', code: 'file_capability_unverified', request_id: requestId, capabilities: missing }
+        }
+        if (dispatch.step.fileCapabilities?.length) {
+          fileEvidence = verifiedFiles.filter(item => dispatch.step.fileCapabilities?.includes(item.capability))
+            .map(item => ({ capability: item.capability, evidenceId: item.evidence_id }))
+        }
+        const checkpointInstructions = checkpoints === 1 ? [
+          '有可用批次时，用当前进程环境中的 AIWS_BRIDGE_RUN_ID、AIWS_BRIDGE_REQUEST_ID、AIWS_BRIDGE_EVIDENCE_ID 来填写 run_id、request_id 和 evidence_id。',
+          '构造 JSON {version:1,run_id,request_id,evidence_id,checkpoint:{eventId,baseWorkVersionId,output:{key,location},covered,evidence,pending,requestHelp?}}。需要其他执行者时用 requestHelp 写明协作问题。',
+          '同一事件重试沿用 eventId。先写 outputs 中的临时文件，再原子重命名为 office-checkpoint-<eventId>.json。收到回执后可移除该事件描述文件。复用约定的输出文件名时，先收到旧回执并移除旧事件描述文件。',
+          '宿主回执写为 outputs/office-checkpoint-receipt-<eventId>.json。第一批 baseWorkVersionId 取派工基线。发布版的下一批以回执 versionId 作为新基准。',
+          '派工基线：' + JSON.stringify(dispatch.workVersionBases ?? []),
+        ].join('\n') : ''
+        return call('delegate_task', {
+          agent: agentId, cwd: work.cwd, title: 'AI Workspace · ' + dispatch.step.title,
+          configuration: { ...requested, version: 1, policy: 'require', request_id: requestId, checkpoints },
+          prompt: [work.prompt, checkpointInstructions, '最终把结果 JSON 写入 outputs/step-result.json。'].filter(Boolean).join('\n'),
+          timeout_ms: (dispatch.step.bridgeTimeoutSeconds ?? 900) * 1000,
+        })
+      })
     } catch {
       // A delegate response can be lost after the runner was created. Reconcile
       // the sole per-attempt task registry before deciding it did not start.
       try {
-        return await this.inspect(dispatch)
+        return await this.inspect(dispatch, undefined, onCheckpoint)
       } catch {
         return { state: 'unknown', reason: '派工回执未确认，正在保留本次独立账本以防重复启动。' }
       }
     }
-    if (typeof result.task_id !== 'string') return { state: 'unknown', reason: 'Agent Bridge 未提供可核对的启动编号' }
-    return this.inspect(dispatch, { provider: 'bridge', runId: result.task_id, agentId: agent.agent })
+    if (result.status === 'not_started' && ['configuration_rejected', 'file_capability_unverified'].includes(String(result.code)) && result.request_id === requestId
+      && result.task_id === undefined && !(await this.runs(dispatch)).length) {
+      return { state: 'not-started', reason: result.code === 'file_capability_unverified'
+        ? 'Bridge 在启动前无法再次确认所需的文件处理能力，未启动本次步骤。'
+        : 'Bridge 已确认无法使用指定配置，未启动本次步骤。' }
+    }
+    if (typeof result.task_id !== 'string' || !runId.test(result.task_id)) return this.inspect(dispatch, undefined, onCheckpoint)
+    const actual: ActualRun = { provider: 'bridge', runId: result.task_id, agentId,
+      ...(fileEvidence?.length && { fileCapabilities: fileEvidence }) }
+    await accepted?.({ state: 'accepted', actual, reason: '执行入口已受理，启动状态及实际配置待核验。' })
+    return this.inspect(dispatch, actual, onCheckpoint)
   }
 
-  async inspect(dispatch: Dispatch, prior?: ActualRun): Promise<RunObservation> {
+  async inspect(dispatch: Dispatch, prior?: ActualRun, onCheckpoint?: CheckpointConsumer): Promise<RunObservation> {
     const env = this.stateEnv(this.files.attempt(dispatch.identity))
     let id = prior?.runId
     if (!id) {
-      const directory = join(env.AGENT_BRIDGE_HOME, 'tasks')
-      const names = await readdir(directory).catch(() => [])
-      const candidates = names.filter(name => /^t_[a-z0-9_]+$/iu.test(name))
+      const candidates = await this.runs(dispatch)
       if (candidates.length !== 1) return { state: 'unknown', reason: '未能从本次派工的独立日志确认原运行，暂停重复启动。' }
       id = candidates[0]!
     }
-    const row = await bridgeCall(await this.bridgeServer(), 'task_status', { task_id: id }, env)
+    if (!runId.test(id)) return { state: 'unknown', reason: 'Bridge 运行编号无法核验。' }
+    const row = await bridgeCall(this.server, 'task_status', { task_id: id }, env)
     if (row.task_id !== id || row.agent !== dispatch.step.executor.agentId || row.cwd !== dirname(dispatch.outputLocation)) {
       return { state: 'unknown', reason: '原运行身份尚未对账' }
     }
-    const established = typeof row.session_id === 'string' || row.status === 'succeeded'
+    const requested = modelRequest(dispatch.step.executor)
+    const receipt = configurationReceipt.safeParse(row.execution_configuration)
+    const observed = receipt.success && receipt.data.request_id === configurationRequestId(dispatch)
+      && receipt.data.protocol === row.protocol ? receipt.data : undefined
+    const proof = requested && observed && sameConfiguration(requested, observed) ? observed : undefined
+    const changed = configurationChangeReceipt.safeParse(row.configuration_change)
+    const change = row.protocol === 'codex-app-server' && changed.success && changed.data.request_id === configurationRequestId(dispatch)
+      ? configurationChangeReason(changed.data) : undefined
+    const configurationIssue = observed && !proof ? '原 Bridge 运行实际使用的服务方、模型或推理强度与派工不一致。'
+      : '原 Bridge 运行的实际配置尚未核验。'
+    const established = proof || typeof row.session_id === 'string' || row.status === 'succeeded'
+    const acceptedAt = typeof row.accepted_at === 'string' ? row.accepted_at : typeof row.created_at === 'string' ? row.created_at : undefined
     const actual: ActualRun = {
       provider: 'bridge', runId: id, agentId: String(row.agent), connection: established ? bridgeProtocol(row.protocol) : undefined,
-      startedAt: typeof row.created_at === 'string' ? row.created_at : undefined, canCancel: true,
+      startedAt: typeof row.started_at === 'string' ? row.started_at : undefined, canCancel: true,
+      ...(proof && { modelProvider: proof.provider, model: proof.model, reasoningEffort: proof.reasoning_effort, configEvidence: `${id}/${proof.evidence_id}` }),
+      ...(proof?.verification_stage === 'before_prompt' && proof.verified_at
+        && { configVerifiedAt: proof.verified_at, configVerificationStage: proof.verification_stage }),
+      ...(prior?.fileCapabilities?.length && { fileCapabilities: prior.fileCapabilities }),
+    }
+    const checkpointVerified = proof?.checkpoints === 1
+    if (!change && onCheckpoint && proof && checkpointVerified && executionStates.has(String(row.status))) {
+      await this.readCheckpoints(dispatch, actual, proof, onCheckpoint)
     }
     if (actual.connection) {
       const current = (await this.settings.read()).checks[actual.agentId]
@@ -298,16 +473,62 @@ export class OfficeBridge {
       }
     }
     const endedAt = typeof row.finished_at === 'string' ? row.finished_at : undefined
-    if (row.status === 'starting' || row.status === 'running') return { state: 'running', actual }
-    if (row.status === 'canceled') return { state: 'cancelled', actual, endedAt }
-    if (row.status !== 'succeeded') {
+    const checkpointIssue = dispatch.requiresCheckpoints && !checkpointVerified ? 'Bridge 未回读确认此步骤所需的检查点通道。' : undefined
+    if (row.status === 'starting' || row.status === 'queued') return { state: 'accepted', actual, acceptedAt }
+    if (row.status === 'running') {
+      if (requested && !proof) return { state: 'accepted', actual, acceptedAt, reason: configurationIssue + '持续按原编号对账。' }
+      if (checkpointIssue) return { state: 'accepted', actual, acceptedAt, reason: checkpointIssue }
+      if (!established) return { state: 'accepted', actual, acceptedAt, reason: '原 Bridge 账本已有编号，尚未核实执行已开始。' }
+      return { state: 'running', actual }
+    }
+    if (row.status === 'configuration_rejected') {
+      return { state: 'failed', actual, endedAt, reason: `${change ?? '执行入口未确认指定配置。'}本步骤的业务提示尚未发送。` }
+    }
+    if (!['timeout', 'canceled', 'cancelled', 'failed', 'error', 'succeeded'].includes(String(row.status))) {
+      return { state: 'accepted', actual, acceptedAt, reason: 'Bridge 尚未报告可核验的执行状态。' }
+    }
+    const outcome = await this.outputReport(dispatch)
+    const partial = { outputs: outcome.report?.outputs, troubleshooting: outcome.report?.troubleshooting }
+    if (row.status === 'timeout') return { state: 'failed', actual, endedAt, ...partial,
+      reason: `${change ?? ''}Bridge 执行端达到步骤时限（timeout），请核对已登记输入和检查点后续作。` }
+    if (row.status === 'canceled' || row.status === 'cancelled') return { state: 'cancelled', actual, endedAt, ...partial, reason: change }
+    if (change) return { state: 'failed', actual, endedAt, ...partial, reason: `${change}已保留可登记产物供复验。` }
+    if (row.status === 'failed' || row.status === 'error') {
       try {
-        const response = await bridgeCall(await this.bridgeServer(), 'task_result', { task_id: id }, env)
-        return { state: 'failed', actual, endedAt, reason: completedFailure(actual.agentId, response.result ?? response.error) }
+        const response = await bridgeCall(this.server, 'task_result', { task_id: id }, env)
+        return { state: 'failed', actual, endedAt, ...partial, reason: completedFailure(actual.agentId, response.result ?? response.error) }
       } catch {
-        return { state: 'failed', actual, endedAt, reason: `代理运行结束（${actual.agentId}），但无法取得脱敏诊断分类。` }
+        return { state: 'failed', actual, endedAt, ...partial, reason: `代理运行结束（${actual.agentId}），但无法取得脱敏诊断分类。` }
       }
     }
+    if (!outcome.report) return { state: 'failed', actual, endedAt, reason: outcome.reason }
+    if (!proof) return { state: 'failed', actual, endedAt, ...partial,
+      reason: configurationIssue + '已保留可登记产物供复验。' }
+    if (checkpointIssue) return { state: 'failed', actual, endedAt, ...partial, reason: checkpointIssue }
+    return { state: 'succeeded', actual, endedAt, ...outcome.report }
+  }
+
+  private async readCheckpoints(dispatch: Dispatch, actual: ActualRun, proof: z.infer<typeof configurationReceipt>, consume: CheckpointConsumer) {
+    const directory = this.files.outputLocation(dispatch.identity)
+    const candidates = await readdir(directory, { withFileTypes: true }).catch(() => [])
+    for (const candidate of candidates) {
+      if (!candidate.isFile() || candidate.name.startsWith(checkpointReceiptPrefix)) continue
+      const eventId = checkpointFile.exec(candidate.name)?.[1]
+      if (!eventId) continue
+      try {
+        const event = checkpointReport.parse(await this.files.bridgeCheckpointReport(dispatch, candidate.name))
+        if (event.checkpoint.eventId !== eventId || event.run_id !== actual.runId || event.request_id !== proof.request_id
+          || event.evidence_id !== proof.evidence_id) continue
+        const { versionId, disposition, reason } = await consume(actual, event.checkpoint)
+        const receipt = { recorded: true, eventId, versionId, disposition, reason }
+        await pinFile(join(directory, `${checkpointReceiptPrefix}${eventId}.json`), Buffer.from(JSON.stringify(receipt)))
+      } catch {
+        // A malformed, partial or failed event does not prevent other batches or terminal reconciliation.
+      }
+    }
+  }
+
+  private async outputReport(dispatch: Dispatch) {
     let submitted: unknown
     try {
       submitted = await this.files.resultReport(dispatch, true)
@@ -315,15 +536,14 @@ export class OfficeBridge {
       const reason = error instanceof SyntaxError
         ? '本地代理的步骤结果文件不是有效 JSON。'
         : '本地代理完成运行，但无法读取 outputs/step-result.json。'
-      return { state: 'failed', actual, endedAt, reason }
+      return { reason }
     }
     const result = workerReport.safeParse(submitted)
-    if (!result.success) return { state: 'failed', actual, endedAt, reason: '本地代理的步骤结果 JSON 与约定格式不符。' }
-    return { state: 'succeeded', actual, endedAt, ...result.data }
+    return result.success ? { report: result.data } : { reason: '本地代理的步骤结果 JSON 与约定格式不符。' }
   }
 
   async cancel(dispatch: Dispatch, actual: ActualRun) {
-    await bridgeCall(await this.bridgeServer(), 'cancel_task', { task_id: actual.runId }, this.stateEnv(this.files.attempt(dispatch.identity)))
+    await bridgeCall(this.server, 'cancel_task', { task_id: actual.runId }, this.stateEnv(this.files.attempt(dispatch.identity)))
     return this.inspect(dispatch, actual)
   }
 }

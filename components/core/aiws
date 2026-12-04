@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+AIWS_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$AIWS_ROOT/engine/.venv/bin/python" "$AIWS_ROOT/engine/upgrade.py" "$@"

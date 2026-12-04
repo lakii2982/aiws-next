@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
-import { coordinatorPlan, OfficeEngine, stepStatus } from '../../src/office/engine.ts'
-import { OfficeHost } from '../../src/office/host.ts'
+import { coordinatorPlan, currentWorkVersions, OfficeEngine, stepReason, stepStatus } from '../../src/office/engine.ts'
+import { OfficeHost, projectTask } from '../../src/office/host.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {
-  ActualRun, Dispatch, OfficeArtifacts, OfficeExecutor, OfficeMaterial, OfficeStore, OfficeTask,
+  ActualRun, Dispatch, OfficeArtifacts, OfficeExecutor, OfficeMaterial, OfficePresenter, OfficeStore, OfficeTask,
   PlanInput, RunObservation, StepSpec,
 } from '../../src/office/engine.ts'
 
@@ -27,6 +27,10 @@ function actual(dispatch: Dispatch): ActualRun {
     provider: dispatch.step.executor.kind,
     runId: dispatch.identity.attemptId,
     agentId: dispatch.step.executor.agentId ?? 'host-agent',
+    modelProvider: dispatch.step.executor.provider ?? 'fixture-provider',
+    model: dispatch.step.executor.model ?? 'fixture-model',
+    reasoningEffort: dispatch.step.executor.reasoningEffort ?? 'high',
+    configEvidence: 'fixture-evidence',
     canCancel: true,
   }
 }
@@ -70,7 +74,7 @@ function fixture() {
     outputLocation: (id) => `/${id.attemptId}`,
     async register(dispatch, output) {
       const content = output.text!
-      const location = `${dispatch.outputLocation}/${output.key}`
+      const location = `${dispatch.outputLocation}/${output.key}/${hash(content)}`
       if (files.has(location) && files.get(location) !== content) throw new Error('immutable version path')
       files.set(location, content)
       return { location, sha256: hash(content) }
@@ -82,7 +86,8 @@ function fixture() {
   }
   const published = new Map<string, string>()
   const presenter = {
-    present: vi.fn(async (receipt: { id: string }) => {
+    present: vi.fn<OfficePresenter['present']>(async (receipt, commit) => {
+      await commit()
       const id = `message-${receipt.id}`
       published.set(receipt.id, id)
       return id
@@ -105,18 +110,588 @@ function instance(task: OfficeTask, logicalId: string) {
   return task.steps.find((node) => node.spec.id === logicalId && task.plan?.stepIds.includes(node.id))!
 }
 
+it('freezes the first eligible approved route and submits that route only', async () => {
+  const f = fixture()
+  const native = { kind: 'dsh', provider: 'local', model: 'fixture-sol', reasoningEffort: 'low' } as const
+  const primary = { kind: 'bridge', agentId: 'old', provider: 'cli', model: 'fixture-cli', reasoningEffort: 'high' } as const
+  const steps = [spec('report', { executor: primary, alternateExecutors: [native], outputs: [producerOutput] })]
+  f.available.mockImplementation(async dispatch => dispatch.step.executor.kind === 'dsh'
+    ? { available: true } : { available: false, reason: '旧 Bridge 无配置回执' })
+  await f.create()
+  await f.save({ reason: '汇总允许原生补位', steps })
+  const task = await f.engine.dispatch(taskId)
+  const step = instance(task, 'report')
+  expect(step.spec.executor).toEqual(primary)
+  expect(step.attempts).toHaveLength(1)
+  expect(step.attempts[0]).toMatchObject({ state: 'succeeded', dispatch: { step: { executor: native }, routeReason: '旧 Bridge 无配置回执' } })
+  expect(f.start).toHaveBeenCalledTimes(1)
+
+  const fixed = fixture()
+  fixed.available.mockResolvedValue({ available: false, reason: '指定入口不可用' })
+  await fixed.create()
+  await fixed.save({ reason: '用户指定入口', steps: [spec('report', { executor: primary })] })
+  const blocked = instance(await fixed.engine.dispatch(taskId), 'report')
+  expect(blocked.attempts).toHaveLength(0)
+  expect(blocked.blocker).toBe('指定入口不可用')
+})
+
+describe('formal coverage and fixed source references', () => {
+  const source = { stepId: 'attachments', key: 'table' }
+  const subject = { stepId: 'report', key: 'table' }
+  const requirements = [{ id: 'attachment-range', subject, scope: '核对全部必查附件的实际正文范围', evidence: [source] }]
+  const steps = [
+    spec('attachments', { outputs: [producerOutput] }),
+    spec('report', { outputs: [producerOutput], dependencies: ['attachments'], inputs: [source] }),
+    spec('review', { dependencies: ['report', 'attachments'], review: [subject], inputs: [source] }),
+  ]
+  const delivery = { mode: 'formal' as const, outputs: [subject], coverage: requirements }
+
+  it('rejects a newly scripted raw material path after intake recorded the directory unavailable', async () => {
+    const f = fixture()
+    const reference = '/outside/历史运行产物'
+    await f.create(false, [{ id: 'audit', name: '历史产物', source: 'path', reference, status: 'unavailable' }])
+    await expect(f.save({ reason: 'reuse failed intake', steps: [spec('report', {
+      instructions: `请读取 ${reference}/audit.json`,
+    })] })).rejects.toThrow('原材料不可用')
+    await expect(f.save({ reason: '重新取得受权来源', steps })).resolves.toMatchObject({ plan: { revision: 1 } })
+  })
+
+  it('requires the review to receive both subject and evidence as registered inputs', async () => {
+    const f = fixture()
+    await f.create()
+    await expect(f.save({ reason: 'formal review without evidence input', delivery,
+      steps: [...steps.slice(0, 2), { ...steps[2]!, inputs: [] }] })).rejects.toThrow('缺少同时引用该交付产物及所需证据')
+  })
+
+  it.each(['no findings', 'changed version', 'remaining gap'])('prevents formal approval with %s', async (scenario) => {
+    const f = fixture()
+    await f.create()
+    await f.save({ reason: 'formal needs actual attachment coverage', steps, delivery })
+    f.start.mockImplementation(async (dispatch) => {
+      const result = succeeded(dispatch)
+      if (dispatch.step.id !== 'review' || result.state !== 'succeeded' || !result.review) return result
+      const valid = dispatch.artifacts[0]!.versionId
+      if (scenario !== 'no findings') result.review.coverage = [{
+        id: 'attachment-range', findings: [{ locator: '来源台账 A2:E486', versionId: scenario === 'changed version' ? 'a'.repeat(64) : valid }],
+        gaps: scenario === 'remaining gap' ? ['扫描件 A431 正文未读'] : [],
+      }]
+      return result
+    })
+    await f.engine.dispatch(taskId)
+    await f.engine.dispatch(taskId)
+    const task = await f.engine.dispatch(taskId)
+    expect(instance(task, 'review').attempts.at(-1)).toMatchObject({ state: 'failed', reason: expect.stringContaining('覆盖要求 attachment-range') })
+    await expect(f.engine.deliver(taskId, task.revision)).rejects.toThrow('尚未验证当前产物')
+    expect(f.presenter.present).not.toHaveBeenCalled()
+  })
+
+  it('publishes the reviewed version with fixed coverage evidence and invalidates only the review on a scope change', async () => {
+    const f = fixture()
+    await f.create()
+    await f.save({ reason: 'formal needs actual attachment coverage', steps, delivery })
+    f.start.mockImplementation(async (dispatch) => {
+      const result = succeeded(dispatch)
+      if (dispatch.step.id === 'review' && result.state === 'succeeded') {
+        result.review = { verdict: 'pass', coverage: [{ id: 'attachment-range',
+          findings: [{ locator: '来源台账 A2:E486、差集 G2:G2', versionId: dispatch.artifacts[0]!.versionId }] }] }
+      }
+      return result
+    })
+    await f.engine.dispatch(taskId)
+    await f.engine.dispatch(taskId)
+    const checked = await f.engine.dispatch(taskId)
+    const attempt = instance(checked, 'review').attempts.at(-1)!
+    const evidence = attempt.dispatch.artifacts[0]!
+    f.files.set(evidence.location, 'changed after review')
+    await expect(f.engine.deliver(taskId, checked.revision)).rejects.toThrow('复核覆盖证据')
+    f.files.set(evidence.location, 'expected content')
+    const done = await f.engine.deliver(taskId, checked.revision)
+    expect(done.receipts[0]).toMatchObject({ status: 'presented', reviews: [attempt.review] })
+
+    const same = await f.save({ reason: '保留现有验收要求', steps, delivery: { mode: 'formal', outputs: [subject] } })
+    expect(same.revision).toBe(done.revision)
+    const update = await f.save({ reason: '覆盖新增来源', steps, delivery: { ...delivery,
+      coverage: [{ ...requirements[0]!, scope: '增加全部必查扫描页的正文范围' }] } })
+    expect(instance(update, 'report')).toEqual(instance(checked, 'report'))
+    expect(instance(update, 'review').id).not.toBe(instance(checked, 'review').id)
+    await expect(f.engine.deliver(taskId, update.revision)).rejects.toThrow('尚未验证当前产物')
+  })
+})
+
+describe('working versions and priority', () => {
+  const output = { stepId: 'formal-sheet', key: 'table' }
+  const batchOutput = { key: 'batch', kind: 'text' } as const
+  const makeBatch = (eventId: string, covered: string[], output = batchOutput.key as string) => ({
+    eventId, baseWorkVersionId: null, output: { key: output, text: covered.join('\n') },
+    covered, evidence: covered.map((row) => `source SKU rows/${row}`), pending: ['attachments pending'],
+  })
+
+  it.each(['claimed', 'running'])('rechecks a new checkpoint requirement for an already %s Bridge producer', async (state) => {
+    const f = fixture()
+    const producer = spec('producer', { executor: { kind: 'bridge', agentId: 'bridge-test' }, outputs: [batchOutput] })
+    const preview = spec('preview', { checkpointInputs: [{ stepId: 'producer', key: 'batch' }] })
+    const waiting = deferred<void>()
+    const availability = deferred<{ available: boolean }>()
+    if (state === 'claimed') {
+      f.available.mockResolvedValueOnce({ available: true }).mockImplementationOnce(() => {
+        waiting.resolve()
+        return availability.promise
+      })
+    }
+    f.start.mockImplementation(async (dispatch) => ({ state: 'running', actual: actual(dispatch) }))
+    await f.create()
+    await f.save({ reason: '最初只需要终态结果', steps: [producer] })
+    const sending = f.engine.dispatch(taskId)
+    if (state === 'claimed') await waiting.promise
+    else await sending
+    try { await f.save({ reason: '后来需要先看一批', steps: [producer, preview] }) }
+    finally { availability.resolve({ available: true }) }
+    const initial = await sending
+    expect(instance(initial, 'producer').attempts[0]?.dispatch.requiresCheckpoints).toBe(false)
+    const retried = await f.engine.dispatch(taskId)
+    const original = instance(retried, 'producer').attempts[0]
+    const consumer = instance(retried, 'preview')
+    if (state === 'claimed') {
+      expect(original).toMatchObject({ state: 'not-started', reason: expect.stringContaining('重新校验增量能力') })
+      expect(f.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requiresCheckpoints: true }), expect.any(Function))
+      expect(stepStatus(retried, consumer)).toBe('waiting')
+    } else {
+      expect(original?.state).toBe('running')
+      expect(f.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requiresCheckpoints: false }), expect.any(Function))
+      expect(stepReason(retried, consumer)).toContain('原 Bridge 派工未确认增量能力')
+    }
+  })
+
+  it('opens the first fixed working version while upstream runs and processes a cumulative second batch', async () => {
+    const f = fixture()
+    f.start.mockImplementation(async dispatch => {
+      if (dispatch.step.id === 'producer') return { state: 'running', actual: actual(dispatch) }
+      if (dispatch.step.id === 'preview-sheet') return {
+        state: 'succeeded', actual: actual(dispatch),
+        outputs: [{ key: 'table', text: f.files.get(dispatch.artifacts[0]!.location) }],
+      }
+      return succeeded(dispatch)
+    })
+    await f.create()
+    await f.save({
+      reason: 'publish a first batch while formal work waits',
+      steps: [
+        spec('producer', { outputs: [batchOutput] }),
+        spec('preview-sheet', {
+          checkpointInputs: [{ stepId: 'producer', key: 'batch', covered: ['B: R02'] }],
+          outputs: [producerOutput], workFor: output,
+        }),
+        spec('formal-sheet', { dependencies: ['producer'], inputs: [{ stepId: 'producer', key: 'batch' }], outputs: [producerOutput] }),
+        spec('review', { dependencies: ['formal-sheet'], review: [output] }),
+      ],
+      delivery: { mode: 'formal', outputs: [output] },
+    })
+    let task = await f.engine.dispatch(taskId)
+    const producer = instance(task, 'producer').attempts[0]!.dispatch
+    expect(stepStatus(task, instance(task, 'producer'))).toBe('running')
+    expect(stepStatus(task, instance(task, 'preview-sheet'))).toBe('waiting')
+    expect(currentWorkVersions(task)).toEqual([])
+
+    const first = await f.engine.reportCheckpoint(producer.identity, makeBatch('first', ['B: R02']))
+    expect(stepStatus(first, instance(first, 'preview-sheet'))).toBe('ready')
+    expect(stepStatus(first, instance(first, 'formal-sheet'))).toBe('waiting')
+    const restarted = f.newEngine()
+    task = await restarted.dispatch(taskId)
+    const [v1] = currentWorkVersions(task)
+    expect(v1).toMatchObject({
+      deliverable: output, covered: ['B: R02'], pending: ['attachments pending'],
+      evidence: ['source SKU rows/B: R02'], disposition: 'published',
+    })
+    expect(f.files.get(v1!.artifact.location)).toBe('B: R02')
+    expect(stepStatus(task, instance(task, 'producer'))).toBe('running')
+    await expect(restarted.deliver(taskId, task.revision)).rejects.toThrow(/当前候选缺少/)
+
+    await restarted.reportCheckpoint(producer.identity, makeBatch('second', ['B: R02', 'C: R03']))
+    task = await restarted.dispatch(taskId)
+    const [v2] = currentWorkVersions(task)
+    expect(v2).toMatchObject({ baseWorkVersionId: v1!.id, covered: ['B: R02', 'C: R03'] })
+    expect(v2!.id).not.toBe(v1!.id)
+    expect(f.files.get(v1!.artifact.location)).toBe('B: R02')
+    expect(f.files.get(v2!.artifact.location)).toBe('B: R02\nC: R03')
+    expect(instance(task, 'preview-sheet').attempts).toHaveLength(2)
+
+    await restarted.report(producer.identity, succeeded(producer))
+    await restarted.dispatch(taskId)
+    task = await restarted.dispatch(taskId)
+    const delivered = await restarted.deliver(taskId, task.revision)
+    const receipt = delivered.receipts[0]!
+    expect(receipt.status).toBe('presented')
+    expect(receipt.artifacts[0]!.versionId).not.toBe(v2!.artifact.versionId)
+    expect(receipt.reviews[0]!.inspected).toEqual(receipt.artifacts)
+  })
+
+  it('replays identical checkpoints across engine instances and keeps a competing version as a candidate', async () => {
+    const f = fixture()
+    f.start.mockImplementation(async dispatch => ({ state: 'running', actual: actual(dispatch) }))
+    await f.create()
+    await f.save({
+      reason: 'draft previews', steps: [spec('formal-sheet', { outputs: [producerOutput] })],
+      delivery: { mode: 'draft', outputs: [output] },
+    })
+    const running = await f.engine.dispatch(taskId)
+    const { identity } = instance(running, 'formal-sheet').attempts[0]!.dispatch
+    const first = makeBatch('batch-one', ['B: R02'], 'table')
+    const other = makeBatch('batch-other', ['C: R03'], 'table')
+    const restarted = f.newEngine()
+    await Promise.all([f.engine.reportCheckpoint(identity, first), restarted.reportCheckpoint(identity, other)])
+    let task = await restarted.get(taskId)
+    const previous = currentWorkVersions(task)[0]!
+    expect(task.workVersions?.map((version) => version.disposition).sort()).toEqual(['candidate', 'published'])
+    expect(await restarted.reportCheckpoint(identity, first)).toEqual(task)
+    await expect(restarted.reportCheckpoint(identity, { ...first, output: { ...first.output, text: 'conflicting bytes' } }))
+      .rejects.toMatchObject({ code: 'conflict' })
+    const afterConflict = await restarted.get(taskId)
+    expect(afterConflict.workVersions?.find((version) => version.eventId === first.eventId)?.conflictingFingerprints)
+      .toHaveLength(1)
+    expect(currentWorkVersions(afterConflict)[0]?.id).toBe(previous.id)
+    const usable = makeBatch('next', [...previous.covered, 'D: R04'], 'table')
+    task = await restarted.reportCheckpoint(identity, { ...usable, baseWorkVersionId: previous.id })
+    expect(currentWorkVersions(task)[0]).toMatchObject({ baseWorkVersionId: previous.id, eventId: 'next' })
+  })
+
+  it('keeps late checkpoints for the original attempt without promoting them', async () => {
+    const f = fixture()
+    f.start.mockImplementation(async dispatch => ({ state: 'running', actual: actual(dispatch) }))
+    await f.create()
+    await f.save({
+      reason: 'draft previews', steps: [spec('formal-sheet', { outputs: [producerOutput] })],
+      delivery: { mode: 'draft', outputs: [output] },
+    })
+    const running = await f.engine.dispatch(taskId)
+    const dispatch = instance(running, 'formal-sheet').attempts[0]!.dispatch
+    const first = await f.engine.reportCheckpoint(dispatch.identity, makeBatch('before', ['B: R02'], 'table'))
+    const [previous] = currentWorkVersions(first)
+    await f.engine.report(dispatch.identity, { state: 'failed', actual: actual(dispatch), reason: 'source timed out' })
+    const late = makeBatch('late', ['B: R02', 'C: R03'], 'table')
+    const current = await f.engine.reportCheckpoint(dispatch.identity, { ...late, baseWorkVersionId: previous!.id })
+    expect(current.workVersions?.at(-1)).toMatchObject({ disposition: 'candidate', checkpointAvailable: false, eventId: 'late' })
+    expect(currentWorkVersions(current)).toEqual([previous])
+  })
+
+  it('dispatches the prerequisite of the new priority first and ignores replay of a superseded request', async () => {
+    const f = fixture()
+    await f.create()
+    const standard = { stepId: 'standard', key: 'table' }
+    const original = await f.save({
+      reason: 'independent deliverables',
+      steps: [spec('standard', { outputs: [producerOutput] }), spec('priority-source'),
+        spec('formal-sheet', { dependencies: ['priority-source'], outputs: [producerOutput] })],
+      delivery: { mode: 'draft', outputs: [standard, output] },
+    })
+    const prior = await f.engine.setPriority(taskId, original.revision, standard, 'message-first')
+    const current = await f.engine.setPriority(taskId, prior.revision, output, 'message-second')
+    const afterReplay = await f.newEngine().setPriority(taskId, original.revision, standard, 'message-first')
+    expect(afterReplay).toEqual(current)
+    await f.newEngine().dispatch(taskId)
+    expect(f.start.mock.calls.map(([dispatch]) => dispatch.step.id))
+      .toEqual(['priority-source', 'formal-sheet', 'standard'])
+  })
+
+  it('updates the same workbook for a new focus and keeps a late old-focus result out of the current version', async () => {
+    const f = fixture()
+    const started = new Map<string, Dispatch>()
+    let renderCount = 0
+    f.start.mockImplementation(async dispatch => {
+      started.set(dispatch.step.id, dispatch)
+      if (['prices', 'slow-C'].includes(dispatch.step.id) || (dispatch.step.id === 'preview' && ++renderCount === 2)) {
+        return { state: 'running', actual: actual(dispatch) }
+      }
+      if (dispatch.step.id === 'preview') return {
+        state: 'succeeded', actual: actual(dispatch),
+        outputs: [{ key: 'table', text: f.files.get(dispatch.artifacts[0]!.location) }],
+      }
+      return succeeded(dispatch)
+    })
+    await f.create()
+    await f.save({
+      reason: 'one workbook includes price gaps and the slower parameter audit',
+      steps: [
+        spec('slow-C'), spec('prices', { outputs: [batchOutput] }), spec('unrelated'),
+        spec('preview', { checkpointInputs: [{ stepId: 'prices', key: 'batch' }], outputs: [producerOutput], workFor: output }),
+        spec('formal-sheet', { dependencies: ['prices', 'slow-C'], outputs: [producerOutput] }),
+      ],
+      delivery: { mode: 'formal', outputs: [output] },
+    })
+    await f.engine.dispatch(taskId)
+    const prices = started.get('prices')!
+    await f.engine.reportCheckpoint(prices.identity, makeBatch('prices-B', ['B: R02']))
+    const first = await f.engine.dispatch(taskId)
+    expect(currentWorkVersions(first)[0]?.covered).toEqual(['B: R02'])
+
+    await f.engine.reportCheckpoint(prices.identity, makeBatch('prices-before-meeting', ['B: R02', 'E: R05']))
+    const rendering = await f.engine.dispatch(taskId)
+    const old = started.get('preview')!
+    expect(stepStatus(rendering, instance(rendering, 'preview'))).toBe('running')
+    await expect(f.engine.setPriority(taskId, rendering.revision, output, 'bad-focus', { focusStepIds: ['unrelated'] }))
+      .rejects.toThrow(/不在该交付项/)
+    const focus = { focusStepIds: ['prices'], focusText: '会议先看缺价' }
+    const prioritized = await f.engine.setPriority(taskId, rendering.revision, output, 'meeting-focus', focus)
+    expect(prioritized.priority).toMatchObject({ deliverable: output, ...focus })
+    const oldResult = await f.engine.report(old.identity, succeeded(old))
+    expect(oldResult.workVersions?.at(-1)).toMatchObject({ disposition: 'candidate', reason: expect.stringContaining('已变化') })
+    expect(currentWorkVersions(oldResult)[0]?.covered).toEqual(['B: R02'])
+
+    await f.engine.reportCheckpoint(prices.identity, makeBatch('prices-BF', ['B: R02', 'F: R06']))
+    const latest = await f.engine.dispatch(taskId)
+    const [working] = currentWorkVersions(latest)
+    expect(started.get('preview')?.workFocus).toEqual(focus)
+    expect(working?.covered).toEqual(['B: R02', 'F: R06'])
+    expect(f.files.get(working!.artifact.location)).toBe('B: R02\nF: R06')
+    expect(stepStatus(latest, instance(latest, 'slow-C'))).toBe('running')
+    expect(stepStatus(latest, instance(latest, 'formal-sheet'))).toBe('waiting')
+    expect(latest.plan?.delivery?.outputs).toEqual([output])
+  })
+
+  it.each(['formal-sheet', 'review'])('blocks new formal delivery if %s has no matching configuration evidence', async (unverified) => {
+    const f = fixture()
+    const executor = { kind: 'dsh', provider: 'fixture-provider', model: 'fixture-model', reasoningEffort: 'high' } as const
+    f.start.mockImplementation(async dispatch => {
+      const result = succeeded(dispatch)
+      if (result.state === 'succeeded' && dispatch.step.id === unverified) {
+        result.actual = unverified === 'review'
+          ? { ...result.actual, reasoningEffort: 'low' }
+          : { ...result.actual, configEvidence: undefined }
+      }
+      return result
+    })
+    await f.create()
+    await f.save({
+      reason: 'a formal delivery needs actual model evidence',
+      steps: [
+        spec('formal-sheet', { executor, outputs: [producerOutput] }),
+        spec('review', { executor, dependencies: ['formal-sheet'], review: [output] }),
+      ],
+      delivery: { mode: 'formal', outputs: [output] },
+    })
+    await f.engine.dispatch(taskId)
+    const reviewed = await f.engine.dispatch(taskId)
+    expect(instance(reviewed, 'review').attempts[0]?.review?.verdict).toBe('pass')
+    await expect(f.engine.deliver(taskId, reviewed.revision)).rejects.toThrow('缺少匹配的实际模型和推理强度凭证')
+    expect((await f.engine.get(taskId)).receipts).toEqual([])
+    expect(f.presenter.present).not.toHaveBeenCalled()
+  })
+})
+
 function desktopScheduler(engine: OfficeEngine) {
   const followup = vi.fn()
   const agent = { id: 'original-chat', status: 'idle', followup, session: { snapshotEvents: () => [] } } as unknown as Agent
   const host: OfficeHost = Reflect.construct(OfficeHost, [
-    { agents: { get: () => agent } },
+    { agents: { get: () => agent }, logger: { warn: vi.fn() } },
     { session: async () => ({ jid: taskId }), load: () => engine.get(taskId), close: vi.fn() },
   ])
   Object.assign(host, { engine })
   return { host, agent, followup }
 }
 
+it('retains recovered execution errors beside the real run after restart', async () => {
+  const f = fixture()
+  const troubleshooting = [{ error: '字段为对象，首次解析失败', recovery: '按实际字段结构重新读取',
+    impact: '在原在售快照内复算 4 条，停售记录已排除' }]
+  f.start.mockImplementation(async dispatch => ({ state: 'succeeded', actual: actual(dispatch), troubleshooting }))
+  await f.create()
+  await f.save({ reason: '核对来源', steps: [spec('source')] })
+  await f.engine.dispatch(taskId)
+  const attempt = projectTask(await f.newEngine().get(taskId)).steps[0]!.attempts[0]!
+  expect(attempt).toMatchObject({ state: 'succeeded', runId: expect.any(String), troubleshooting })
+})
+
+describe('reassigning a failed summary', () => {
+  const executor = { kind: 'dsh', provider: 'test', model: 'worker', reasoningEffort: 'high' } as const
+  const upstreamKeys = Array.from({ length: 13 }, (_, i) => 'data' + i)
+  const sources = upstreamKeys.map(key => ({ stepId: 'fam-main', key }))
+  const report = { stepId: 'report', key: 'table' }
+  async function beforeReassignment() {
+    const f = fixture()
+    await f.create()
+    await f.save({ reason: '初版', steps: [
+      spec('fam-main', { outputs: upstreamKeys.map(key => ({ key, kind: 'text' })) }),
+      spec('report', { dependencies: ['fam-main'], inputs: sources, outputs: [producerOutput] }),
+      spec('review', { dependencies: ['report'], review: [report] }),
+    ], delivery: { mode: 'formal', outputs: [report] } })
+    f.start.mockImplementation(async d => d.step.id === 'report' ? { state: 'running', actual: actual(d) } : succeeded(d))
+    await f.engine.dispatch(taskId)
+    await f.engine.dispatch(taskId)
+    const task = await f.engine.get(taskId)
+    const attempt = instance(task, 'report').attempts[0]!
+    const command = { stepId: 'report', attemptId: attempt.dispatch.identity.attemptId, executor, reason: '超时后只改汇总' }
+    return { f, task, attempt, command }
+  }
+  it('reuses 13 pinned inputs, preserves the formal scope and replays once across an unrelated revision', async () => {
+    const { f, task, attempt, command } = await beforeReassignment()
+    await expect(f.engine.reassignStep(taskId, task.revision, command)).rejects.toMatchObject({ code: 'blocked' })
+    const failed = await f.engine.report(attempt.dispatch.identity, { state: 'failed', actual: attempt.actual!, reason: 'timeout' })
+    const upstream = instance(failed, 'fam-main')
+    await f.engine.receiveMaterials(taskId, failed.revision, [{ id: 'other', name: '另一分支材料', source: 'path',
+      reference: 'other.txt', status: 'mentioned' }], '无关状态更新')
+    const [first, replay] = await Promise.all([1, 2].map(() => f.engine.reassignStep(taskId, failed.revision, command)))
+    expect(first!.revision).toBe(replay!.revision)
+    expect(first!.plan?.delivery).toEqual(failed.plan?.delivery)
+    expect(instance(first!, 'fam-main')).toEqual(upstream)
+    expect(instance(first!, 'report').spec.inputs?.map(ref => ref.versionId))
+      .toEqual(attempt.dispatch.artifacts.map(item => item.versionId))
+    f.start.mockImplementation(async d => succeeded(d))
+    await f.engine.dispatch(taskId)
+    const finished = await f.engine.dispatch(taskId)
+    const retried = instance(finished, 'report').attempts.at(-1)!
+    expect(retried.dispatch.artifacts).toEqual(attempt.dispatch.artifacts)
+    expect(instance(finished, 'review').attempts.at(-1)?.dispatch.reviewArtifacts).toEqual(retried.artifacts)
+    expect(f.start.mock.calls.filter(([d]) => d.step.id === 'fam-main')).toHaveLength(1)
+    expect(f.start.mock.calls.filter(([d]) => d.step.id === 'report')).toHaveLength(2)
+    expect(await f.engine.reassignStep(taskId, failed.revision, command)).toEqual(finished)
+    await expect(f.engine.reassignStep(taskId, failed.revision, { ...command, executor: { ...executor, model: 'other' } }))
+      .rejects.toMatchObject({ code: 'conflict' })
+  })
+  it('blocks reassignment when any pinned input no longer matches its registered bytes', async () => {
+    const { f, attempt, command } = await beforeReassignment()
+    const failed = await f.engine.report(attempt.dispatch.identity, { state: 'failed', actual: attempt.actual!, reason: 'timeout' })
+    f.files.set(attempt.dispatch.artifacts[0]!.location, 'changed')
+    await expect(f.engine.reassignStep(taskId, failed.revision, command)).rejects.toMatchObject({ code: 'blocked' })
+    expect((await f.engine.get(taskId)).revision).toBe(failed.revision)
+  })
+
+  it('reassigns an unclaimed ready step using its thirteen current inputs and preserves formal scope', async () => {
+    const f = fixture()
+    await f.create()
+    await f.save({ reason: '初版', steps: [
+      spec('fam-main', { outputs: upstreamKeys.map(key => ({ key, kind: 'text' })) }),
+      spec('report', { dependencies: ['fam-main'], inputs: sources, outputs: [producerOutput] }),
+      spec('review', { dependencies: ['report'], review: [report] }),
+    ], delivery: { mode: 'formal', outputs: [report] } })
+    const original = await f.engine.dispatch(taskId)
+    const upstream = instance(original, 'fam-main')
+    expect(instance(original, 'report').attempts).toHaveLength(0)
+    const command = { stepId: 'report', executor, reason: '只改未领取的汇总' }
+    const changed = await f.engine.reassignStep(taskId, original.revision, command)
+    expect(await f.engine.reassignStep(taskId, original.revision, command)).toEqual(changed)
+    expect(changed.plan?.delivery).toEqual(original.plan?.delivery)
+    expect(instance(changed, 'fam-main')).toEqual(upstream)
+    expect(instance(changed, 'report').spec.inputs?.map(ref => ref.versionId))
+      .toEqual(upstream.attempts[0]!.artifacts.map(artifact => artifact.versionId))
+    await f.engine.dispatch(taskId)
+    expect(f.start.mock.calls.map(([d]) => [d.step.id, d.step.executor.model])).toEqual([
+      ['fam-main', undefined], ['report', executor.model],
+    ])
+  })
+
+  it('withdraws a claimed attempt without submitting it when a targeted reassignment wins the race', async () => {
+    const f = fixture()
+    const preparing = deferred<void>()
+    const availability = deferred<{ available: boolean }>()
+    f.available.mockResolvedValueOnce({ available: true }).mockImplementationOnce(() => {
+      preparing.resolve()
+      return availability.promise
+    })
+    await f.create()
+    await f.save({ reason: '最初入口', steps: [spec('report')] })
+    const first = f.engine.dispatch(taskId)
+    await preparing.promise
+    const task = await f.engine.get(taskId)
+    const attempt = instance(task, 'report').attempts[0]!
+    expect(projectTask(task).steps[0]?.attempts[0]).toMatchObject({ state: 'claimed', runId: undefined, claimedAt: expect.any(String) })
+    const reportStep = instance(task, 'report')
+    try {
+      await f.engine.reassignStep(taskId, task.revision, {
+        stepId: reportStep.id, attemptId: attempt.dispatch.identity.attemptId, executor, reason: '认领尚未提交',
+      })
+    } finally { availability.resolve({ available: true }) }
+    await first
+    const reissued = await f.engine.dispatch(taskId)
+    expect(reissued.steps.find(step => step.id === reportStep.id)?.attempts[0]?.state).toBe('not-started')
+    expect(instance(reissued, 'report').attempts[0]?.dispatch.step.executor).toEqual(executor)
+    expect(f.start).toHaveBeenCalledOnce()
+  })
+
+  it.each(['route', 'material scope', 'instructions'])('keeps the physical checkpoint and revalidates its source after a change to %s', async (change) => {
+    const f = fixture()
+    const source: OfficeMaterial = { id: 'sku', name: '在售视图', source: 'project',
+      reference: '行 B:F', version: 'v1', location: '/isolated/v1', status: 'available' }
+    const target = { stepId: 'report', key: 'table' }
+    const steps = [
+      spec('batch', { materials: [source.id], outputs: [{ key: 'rows', kind: 'text' }] }),
+      spec('preview', { checkpointInputs: [{ stepId: 'batch', key: 'rows', covered: ['B'] }],
+        outputs: [producerOutput], workFor: target }),
+      spec('report', { outputs: [producerOutput], dependencies: ['batch'] }),
+    ]
+    await f.create(false, [source])
+    await f.save({ reason: '第一批先做工作版', steps, delivery: { mode: 'draft', outputs: [target] } })
+    f.start.mockImplementation(async (dispatch) => dispatch.step.id === 'batch'
+      ? { state: 'running', actual: actual(dispatch) }
+      : dispatch.step.id === 'preview' && dispatch.step.executor.model !== executor.model
+        ? { state: 'failed', actual: actual(dispatch), reason: 'timeout' }
+        : succeeded(dispatch))
+    const started = await f.engine.dispatch(taskId)
+    const first = instance(started, 'batch').attempts[0]!
+    await f.engine.reportCheckpoint(first.dispatch.identity, {
+      eventId: 'B-rows', baseWorkVersionId: null, output: { key: 'rows', text: 'B' },
+      covered: ['B'], evidence: ['在售视图 R02'],
+    })
+    const reportFailed = await f.engine.dispatch(taskId)
+    const preview = instance(reportFailed, 'preview').attempts[0]!
+    const pinned = preview.dispatch.artifacts[0]!
+    await f.engine.reassignStep(taskId, reportFailed.revision, {
+      stepId: 'preview', attemptId: preview.dispatch.identity.attemptId, executor, reason: '沿用旧的第一批固定文件',
+    })
+    const failed = await f.engine.report(first.dispatch.identity, { state: 'failed', actual: first.actual!, reason: 'timeout' })
+    if (change === 'material scope') {
+      await f.engine.receiveMaterials(taskId, failed.revision, [{ ...source, reference: '行 B:G' }], '补入先前未挂的行')
+    } else if (change === 'instructions') {
+      const current = coordinatorPlan(failed)!
+      await f.save({ reason: '改变源步骤范围', delivery: failed.plan?.delivery,
+        steps: current.steps.map((step) => step.id === 'batch' ? { ...step, instructions: '只核附件' } : step) })
+    } else {
+      await f.engine.reassignStep(taskId, failed.revision, {
+        stepId: 'batch', attemptId: first.dispatch.identity.attemptId,
+        executor: { ...executor, model: 'another-worker' }, reason: '继续后续批次',
+      })
+    }
+    const result = await f.newEngine().dispatch(taskId)
+    const sourceNow = instance(result, 'batch')
+    expect(sourceNow.id).not.toBe(pinned.stepId)
+    expect(sourceNow.attempts[0]?.state).toBe('running')
+    const currentPreview = instance(result, 'preview')
+    expect(currentPreview.spec.checkpointInputs?.[0]?.versionId).toEqual(pinned.versionId)
+    if (change === 'route') {
+      expect(sourceNow.attempts[0]?.dispatch.resumeCheckpoints).toEqual([expect.objectContaining({ artifact: pinned, covered: ['B'] })])
+      expect(currentPreview.attempts[0]?.dispatch.artifacts).toEqual([pinned])
+      expect(currentWorkVersions(result)[0]?.covered).toEqual(['B'])
+    } else {
+      expect(sourceNow.attempts[0]?.dispatch.resumeCheckpoints).toBeUndefined()
+      expect(currentPreview.attempts).toEqual([])
+      expect(stepStatus(result, currentPreview)).toBe('waiting')
+    }
+  })
+})
+
 describe('office task scheduling', () => {
+  it('records actual acceptance while execution is queued and preserves running if acceptance arrives late', async () => {
+    const f = fixture()
+    const acceptedAt = '2026-12-03T07:12:00.000Z'
+    f.start.mockImplementation(async dispatch => ({ state: 'accepted', actual: actual(dispatch), acceptedAt, reason: '执行端排队' }))
+    await f.create()
+    await f.save({ reason: 'accepted does not mean running', steps: [spec('worker')] })
+    const queued = await f.engine.dispatch(taskId)
+    const step = instance(queued, 'worker')
+    const accepted = step.attempts[0]!
+    expect(stepStatus(queued, step)).toBe('accepted')
+    expect(accepted).toMatchObject({ acceptedAt, reason: '执行端排队', actual: { runId: expect.any(String), acceptedAt } })
+    expect(accepted.actual?.startedAt).toBeUndefined()
+    const original = { ...accepted.actual!, startedAt: '2026-12-03T07:12:01.000Z' }
+    f.inspect.mockResolvedValueOnce({ state: 'running', actual: original })
+    const running = await f.newEngine().reconcile(taskId)
+    expect(stepStatus(running, instance(running, 'worker'))).toBe('running')
+    const late = await f.engine.report(accepted.dispatch.identity, {
+      state: 'accepted', actual: { ...original, startedAt: undefined }, reason: '迟到受理回执',
+    })
+    expect(stepStatus(late, instance(late, 'worker'))).toBe('running')
+    expect(instance(late, 'worker').attempts[0]?.actual).toEqual(original)
+    expect(f.start).toHaveBeenCalledTimes(1)
+  })
+
   it.each([true, false])('resumes automatic dispatch and only wakes the controller for unresolved work (available=%s)', async available => {
     vi.useFakeTimers()
     const f = fixture()
@@ -145,10 +720,10 @@ describe('office task scheduling', () => {
     const reply = deferred<OfficeTask>()
     try {
       const empty = await f.create()
-      const dispatch = vi.spyOn(f.engine, 'dispatch').mockImplementationOnce(() => reply.promise)
       await host.restore(agent)
+      const get = vi.spyOn(f.engine, 'get').mockImplementationOnce(() => reply.promise)
       await vi.advanceTimersByTimeAsync(2_000)
-      expect(dispatch).toHaveBeenCalledTimes(1)
+      expect(get).toHaveBeenCalledTimes(1)
       await f.save({ reason: 'new plan', steps: [spec('make')] })
       await host.restore(agent)
       await vi.advanceTimersByTimeAsync(2_000)
@@ -156,6 +731,52 @@ describe('office task scheduling', () => {
       await vi.advanceTimersByTimeAsync(5_000)
       expect(f.start).toHaveBeenCalledTimes(1)
     } finally {
+      host.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps progressing current steps while an archived inspection and an unrelated launch acknowledgement remain pending', async () => {
+    vi.useFakeTimers()
+    const f = fixture()
+    const { host, agent } = desktopScheduler(f.engine)
+    const historical = deferred<RunObservation>()
+    const acknowledgement = deferred<RunObservation>()
+    try {
+      await f.create()
+      await f.save({ reason: '旧计划', steps: [spec('historical', { executor: { kind: 'bridge', agentId: 'local' } })] })
+      f.start.mockImplementation(async d => d.step.id === 'historical' ? { state: 'running', actual: actual(d) }
+        : d.step.id === 'slow' ? acknowledgement.promise : succeeded(d))
+      const old = await f.engine.dispatch(taskId)
+      const oldRun = instance(old, 'historical').attempts[0]!.actual!
+      f.inspect.mockImplementation(async d => d.step.id === 'historical' ? historical.promise : { state: 'unknown' })
+      await f.save({ reason: '独立工作可推进', steps: [spec('slow'), spec('ready', { outputs: [producerOutput] }),
+        spec('dependent', { dependencies: ['ready'], inputs: [{ stepId: 'ready', key: 'table' }] })] })
+      await host.restore(agent)
+      await vi.advanceTimersByTimeAsync(10_000)
+      const progressing = await f.engine.get(taskId)
+      expect(instance(progressing, 'dependent').attempts[0]?.state).toBe('succeeded')
+      const slow = projectTask(progressing).steps.find(step => step.id === 'slow')!
+      expect(slow.state).toBe('submitting')
+      expect(slow.attempts[0]).toMatchObject({ runId: undefined, claimedAt: expect.any(String), submittedAt: expect.any(String) })
+      expect(f.inspect).toHaveBeenCalledOnce()
+      expect(f.start.mock.calls.map(([d]) => d.step.id).sort()).toEqual(['dependent', 'historical', 'ready', 'slow'])
+      const unresolved = instance(progressing, 'slow').attempts[0]!
+      await expect(f.engine.reassignStep(taskId, progressing.revision, {
+        stepId: 'slow', attemptId: unresolved.dispatch.identity.attemptId,
+        executor: { kind: 'dsh', provider: 'fixture', model: 'replacement', reasoningEffort: 'high' }, reason: '回执未到',
+      })).rejects.toMatchObject({ code: 'blocked' })
+      historical.resolve({ state: 'failed', actual: oldRun, reason: '原执行端超时' })
+      acknowledgement.resolve({ state: 'unknown', reason: '请求回执丢失' })
+      f.inspect.mockImplementation(async d => ({ state: 'running', actual: actual(d) }))
+      await vi.advanceTimersByTimeAsync(2_000)
+      const recovered = await f.engine.get(taskId)
+      expect(recovered.steps.find(step => step.id === 'historical')?.attempts[0]).toMatchObject({ state: 'failed', actual: oldRun })
+      expect(instance(recovered, 'slow').attempts[0]).toMatchObject({ state: 'running', actual: actual(unresolved.dispatch) })
+      expect(f.start).toHaveBeenCalledTimes(4)
+    } finally {
+      historical.resolve({ state: 'unknown' })
+      acknowledgement.resolve({ state: 'unknown' })
       host.dispose()
       vi.useRealTimers()
     }
@@ -387,6 +1008,31 @@ describe('office task scheduling', () => {
     await expect(restart.control(taskId, ended.revision, 'continue')).rejects.toMatchObject({ code: 'stopped' })
   })
 
+  it('records actual acceptance before the executor finishes checking launch status', async () => {
+    const f = fixture()
+    const accepted = deferred<void>()
+    const inspect = deferred<void>()
+    f.start.mockImplementation(async (dispatch, acknowledge) => {
+      const { provider, runId, agentId } = actual(dispatch)
+      await acknowledge!({ state: 'accepted', actual: { provider, runId, agentId } })
+      accepted.resolve()
+      await inspect.promise
+      return { state: 'running', actual: actual(dispatch) }
+    })
+    await f.create()
+    await f.save({ reason: '派工受理与启动状态分别登记', steps: [spec('step')] })
+    const dispatch = f.engine.dispatch(taskId)
+    await accepted.promise
+    try {
+      const staged = projectTask(await f.engine.get(taskId)).steps[0]!
+      expect(staged.state).toBe('accepted')
+      expect(staged.attempts[0]).toMatchObject({ runId: 'step-1', startedAt: undefined,
+        actualConfig: { model: undefined }, observedAt: expect.any(String) })
+    } finally { inspect.resolve() }
+    const running = await dispatch
+    expect(instance(running, 'step').attempts[0]).toMatchObject({ state: 'running', actual: { model: 'fixture-model' } })
+  })
+
   it('rechecks pause after claiming and before sending the work', async () => {
     const f = fixture()
     const secondCheck = deferred<{ available: boolean }>()
@@ -408,6 +1054,46 @@ describe('office task scheduling', () => {
     const completed = await f.engine.dispatch(taskId)
     expect(instance(completed, 'step').attempts).toHaveLength(1)
     expect(f.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a pause valid across unrelated run reports and rejects reversal from before the pause', async () => {
+    const f = fixture()
+    await f.create()
+    await f.save({ reason: '一条在跑', steps: [spec('step')] })
+    f.start.mockImplementation(async d => ({ state: 'running', actual: actual(d) }))
+    const running = await f.engine.dispatch(taskId)
+    const original = instance(running, 'step').attempts[0]!
+    const finished = await f.engine.report(original.dispatch.identity, succeeded(original.dispatch))
+    const paused = await f.engine.control(taskId, running.revision, 'pause')
+    expect(paused.phase).toBe('paused')
+    expect(instance(paused, 'step')).toEqual(instance(finished, 'step'))
+    await expect(f.engine.control(taskId, running.revision, 'continue')).rejects.toMatchObject({ code: 'conflict' })
+    await expect(f.engine.control(taskId, paused.revision, 'continue')).resolves.toMatchObject({ phase: 'active' })
+  })
+
+  it('resumes a paused submission only when the host proves it never reached the executor', async () => {
+    const f = fixture()
+    const preparing = deferred<void>()
+    const observation = deferred<RunObservation>()
+    f.start.mockImplementationOnce(async () => {
+      preparing.resolve()
+      return observation.promise
+    })
+    await f.create()
+    await f.save({ reason: '在准备材料时暂停', steps: [spec('step')] })
+    const dispatch = f.engine.dispatch(taskId)
+    await preparing.promise
+    await f.control('pause')
+    observation.resolve({ state: 'not-started', reason: '控制期间未发送', retryOnResume: true })
+    const paused = await dispatch
+    const first = instance(paused, 'step').attempts[0]
+    expect(first?.state).toBe('not-started')
+    expect(first?.actual).toBeUndefined()
+    await f.engine.dispatch(taskId)
+    expect(f.start).toHaveBeenCalledOnce()
+    await f.control('continue')
+    const resumed = await f.engine.dispatch(taskId)
+    expect(instance(resumed, 'step').attempts.map(attempt => attempt.state)).toEqual(['not-started', 'succeeded'])
   })
 
   it('keeps step versions across harmless key ordering and supports withdrawing the only unstarted step', async () => {
@@ -620,6 +1306,48 @@ describe('office task delivery', () => {
     expect(f.presenter.present).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['pending', 'presented'])('binds a new formal receipt to the new review scope when the old receipt is %s', async (status) => {
+    const f = fixture()
+    const subject = { stepId: 'draft', key: 'table' }
+    const v1: OfficeMaterial = {
+      id: 'scope', name: 'source rows', source: 'project', reference: 'review input', status: 'available',
+      version: 'scope-v1', location: '/isolated/scope-v1',
+    }
+    if (status === 'pending') f.presenter.present.mockRejectedValueOnce(new Error('presentation not confirmed'))
+    await f.create(false, [v1])
+    await f.save({
+      reason: 'formal result with independently reviewed source rows',
+      steps: [
+        spec('draft', { outputs: [producerOutput] }),
+        spec('review', { dependencies: ['draft'], review: [subject], materials: ['scope'] }),
+      ],
+      delivery: { mode: 'formal', outputs: [subject] },
+    })
+    await f.engine.dispatch(taskId)
+    const reviewed = await f.engine.dispatch(taskId)
+    const initial = await f.engine.deliver(taskId, reviewed.revision)
+    const old = initial.receipts[0]!
+    expect(old.status).toBe(status)
+    const v2 = status === 'pending'
+      ? { ...v1, version: 'scope-v2', location: '/isolated/scope-v2' }
+      : { ...v1, reference: 'source rows R01–R06, previously R01–R03' }
+    const changed = await f.engine.receiveMaterials(taskId, initial.revision, [v2], 'additional source rows in review')
+    await expect(f.newEngine().deliver(taskId, reviewed.revision)).rejects.toThrow('尚未验证当前产物')
+    const refreshed = await f.engine.dispatch(taskId)
+    expect(instance(refreshed, 'review').attempts[0]?.dispatch.materials).toEqual([v2])
+    await expect(f.newEngine().deliver(taskId, reviewed.revision)).rejects.toMatchObject({ code: 'conflict' })
+    const latest = await f.newEngine().deliver(taskId, refreshed.revision)
+    const replacement = latest.receipts[1]!
+    expect(replacement.id).not.toBe(old.id)
+    expect(replacement.status).toBe('presented')
+    expect(replacement.artifacts).toEqual(old.artifacts)
+    expect(replacement.reviews[0]?.inputsDigest).not.toBe(old.reviews[0]?.inputsDigest)
+    expect(replacement.reviews[0]?.actual.runId).not.toBe(old.reviews[0]?.actual.runId)
+    expect(latest.receipts[0]?.status).toBe(status)
+    expect(f.presenter.present.mock.calls.map(([receipt]) => receipt.id)).toEqual([old.id, replacement.id])
+    if (status === 'pending') expect(latest.receipts[0]?.supersededAt).toBeTruthy()
+  })
+
   it('delivers the reviewed original once when its optional repair branch is inactive', async () => {
     const f = fixture()
     const original = { stepId: 'draft', key: 'table' }
@@ -653,6 +1381,91 @@ describe('office task delivery', () => {
     expect((await f.engine.get(taskId)).receipts).toHaveLength(1)
   })
 
+  it.each(['pause', 'review scope'])('rejects an in-flight formal receipt when the %s change commits first', async (change) => {
+    const f = fixture()
+    const ref = { stepId: 'draft', key: 'table' }
+    const source: OfficeMaterial = { id: 'scope', name: '在售视图', source: 'project',
+      reference: '行 B:F', version: 'v1', location: '/isolated/v1', status: 'available' }
+    await f.create(false, [source])
+    await f.save({ reason: 'independent review', steps: [
+      spec('draft', { outputs: [producerOutput] }),
+      spec('review', { dependencies: ['draft'], review: [ref], materials: [source.id] }),
+    ], delivery: { mode: 'formal', outputs: [ref] } })
+    await f.engine.dispatch(taskId)
+    const reviewed = await f.engine.dispatch(taskId)
+    const waiting = deferred<void>()
+    const release = deferred<void>()
+    f.presenter.present.mockImplementationOnce(async (receipt, commit) => {
+      waiting.resolve()
+      await release.promise
+      await commit()
+      f.published.set(receipt.id, 'stale card')
+      return 'stale card'
+    })
+    const presenting = f.engine.deliver(taskId, reviewed.revision)
+    await waiting.promise
+    try {
+      if (change === 'pause') await f.control('pause')
+      else {
+        const pending = await f.engine.get(taskId)
+        await f.engine.receiveMaterials(taskId, pending.revision, [{ ...source, reference: '行 B:G' }], '补入复核范围')
+      }
+    } finally {
+      release.resolve()
+    }
+    const finished = await presenting
+    expect(f.published.size).toBe(0)
+    expect(finished.receipts[0]).toMatchObject({
+      status: 'pending',
+      reason: change === 'pause' ? '任务当前未允许交付' : '复核步骤 review 尚未验证当前产物',
+    })
+    expect(finished.receipts[0]?.presentationCommittedAt).toBeUndefined()
+    await f.newEngine().reconcile(taskId)
+    expect(f.presenter.present).toHaveBeenCalledTimes(1)
+  })
+
+  it('recovers an exact committed formal receipt once when presentation commits before a pause', async () => {
+    const f = fixture()
+    const ref = { stepId: 'draft', key: 'table' }
+    await f.create()
+    await f.save({ reason: 'independent review', steps: [
+      spec('draft', { outputs: [producerOutput] }),
+      spec('review', { dependencies: ['draft'], review: [ref] }),
+    ], delivery: { mode: 'formal', outputs: [ref] } })
+    await f.engine.dispatch(taskId)
+    const reviewed = await f.engine.dispatch(taskId)
+    const committed = deferred<void>()
+    const release = deferred<void>()
+    f.presenter.present.mockImplementationOnce(async (_receipt, commit) => {
+      await commit()
+      committed.resolve()
+      await release.promise
+      throw new Error('宿主在追加文件卡片前退出')
+    })
+    const presenting = f.engine.deliver(taskId, reviewed.revision)
+    await committed.promise
+    try {
+      const paused = await f.control('pause')
+      expect(paused.receipts[0]?.presentationCommittedAt).toBeTruthy()
+      expect(f.published.size).toBe(0)
+    } finally {
+      release.resolve()
+    }
+    const interrupted = await presenting
+    expect(interrupted.phase).toBe('paused')
+    expect(interrupted.receipts[0]?.status).toBe('pending')
+    const recovered = await f.newEngine().reconcile(taskId)
+    expect(recovered.phase).toBe('paused')
+    expect(recovered.receipts[0]).toMatchObject({
+      id: interrupted.receipts[0]?.id,
+      status: 'presented',
+      presentationCommittedAt: interrupted.receipts[0]?.presentationCommittedAt,
+    })
+    expect(f.published.size).toBe(1)
+    await f.newEngine().reconcile(taskId)
+    expect(f.presenter.present).toHaveBeenCalledTimes(2)
+  })
+
   it('releases only a reviewed current version and recovers a lost presentation receipt after stopping', async () => {
     const f = fixture()
     const ref = { stepId: 'draft', key: 'table' }
@@ -672,7 +1485,8 @@ describe('office task delivery', () => {
     f.files.set(output.location, 'tampered')
     await expect(f.engine.deliver(taskId, reviewed.revision)).rejects.toThrow('内容变化')
     f.files.set(output.location, 'expected content')
-    f.presenter.present.mockImplementationOnce(async (receipt) => {
+    f.presenter.present.mockImplementationOnce(async (receipt, commit) => {
+      await commit()
       f.published.set(receipt.id, 'actual original-chat message')
       throw new Error('response lost after publish')
     })
