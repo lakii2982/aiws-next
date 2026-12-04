@@ -52,6 +52,7 @@ function hostFixture(...messages: HumanMessage[]) {
   })
   const engine = {
     savePlan,
+    reassignStep: vi.fn(async (jid: string, _revision: number, _input: object) => tasks.get(jid)!),
     control: vi.fn(async (jid: string, revision: number, command: 'pause' | 'continue' | 'stop') => {
       const current = tasks.get(jid)!
       if (current.revision !== revision) throw new Error('conflict')
@@ -80,7 +81,7 @@ function hostFixture(...messages: HumanMessage[]) {
   const host = Object.assign(Object.create(OfficeHost.prototype), {
     sessionWork: new Map(), core, materials, track: vi.fn(),
     native: { configurations: async () => [{ provider: textExecutor.provider, model: textExecutor.model, reasoningEfforts: ['low'] }] },
-    ledger: { session: async () => structuredClone(state), editSession: async (_id: string, update: (next: typeof state) => void) => update(state) },
+    ledger: { settings: async () => ({ enabled: [], checks: {} }), session: async () => structuredClone(state), editSession: async (_id: string, update: (next: typeof state) => void) => update(state) },
     engine,
   }) as OfficeHost
   const execute = (method: string, args: unknown) => host.controllerTools(agent).find(item => item.name === method)!
@@ -689,6 +690,79 @@ describe('office host intake', () => {
     const reassigned: StepSpec = { ...review, executor: { kind: 'bridge', agentId: 'codex' } }
     await fixture.execute('work_plan', { ...input, steps: [production, reassigned] })
     expect(fixture.savePlan.mock.lastCall?.[2].steps[1]).toEqual({ ...reassigned, trustedReviewRequirements: original + '\n\n' + formal })
+  })
+})
+
+describe('controller routing for an office assignment', () => {
+  const writer = { id: 'write', title: '写稿', instructions: '写一份简报', executor: textExecutor,
+    dependencies: [], materials: [], outputs: [{ key: 'draft', kind: 'text' }] }
+  const reviewer = { id: 'review', title: '独立复核', instructions: '按原要求审稿', executor: textExecutor,
+    dependencies: ['write'], materials: [], outputs: [], review: [{ stepId: 'write', key: 'draft' }] }
+  const header = { jid: firstTask.jid, revision: 1, reason: '按原交办写稿' }
+
+  it('binds a sole writer to a direct nomination and keeps it when a plan is edited', async () => {
+    const f = hostFixture(human('one', 'Example Alpha，这次用 Kimi 写初稿。'))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    await f.execute('work_plan', { ...header, steps: [writer] })
+    expect(f.savePlan.mock.lastCall?.[2].steps[0]?.routing).toEqual({ requestedAgentId: 'kimi' })
+    await f.execute('work_plan', { ...header, edit: { basePlanRevision: 1, steps: [{ ...writer, title: '改稿' }] } })
+    expect(f.savePlan.mock.lastCall?.[2].steps[0]?.routing).toEqual({ requestedAgentId: 'kimi' })
+  })
+
+  it('requires multi-step plans to bind the named worker to its role', async () => {
+    const f = hostFixture(human('one', 'Example Alpha，请用 Kimi 写简报，再独立复核。'))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    await expect(f.execute('work_plan', { ...header, steps: [writer, reviewer] })).rejects.toThrow('点名')
+    const evidence = { requestedAgentId: 'kimi', requestQuote: '用 Kimi' }
+    await expect(f.execute('work_plan', { ...header, steps: [writer, { ...reviewer, routing: evidence }] })).rejects.toThrow('点名')
+    await expect(f.execute('work_plan', { ...header, steps: [
+      { ...writer, routing: evidence }, { ...reviewer, routing: evidence },
+    ] })).rejects.toThrow('点名')
+    await f.execute('work_plan', { ...header, steps: [
+      { ...writer, routing: { requestedAgentId: 'kimi', requestQuote: '请用 Kimi 写简报' } }, reviewer,
+    ] })
+    const steps = f.savePlan.mock.lastCall![2].steps
+    expect(steps[0]!.routing).toEqual({ requestedAgentId: 'kimi' })
+    expect(steps[1]!.routing).toBeUndefined()
+    f.state.messages.push(human('next', '继续按原要求。'))
+    await expect(f.execute('work_plan', { ...header, steps: [
+      { ...writer, id: 'rewrite' }, { ...reviewer, dependencies: ['rewrite'], review: [{ stepId: 'rewrite', key: 'draft' }] },
+    ] })).rejects.toThrow('点名')
+  })
+
+  it('keeps tag routing optional and does not turn an article topic into an assignment', async () => {
+    const f = hostFixture(human('one', 'Example Alpha，写一篇介绍 Codex 的文章。'))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    await expect(f.execute('work_plan', { ...header, steps: [
+      { ...writer, routing: { requestedAgentId: 'codex', requestQuote: '介绍 Codex' } },
+    ] })).rejects.toThrow('真人')
+    await f.execute('work_plan', { ...header, steps: [{ ...writer, routing: { workTags: ['中文润色'] } }] })
+    expect(f.savePlan.mock.lastCall?.[2].steps[0]?.routing).toEqual({ workTags: ['中文润色'] })
+  })
+
+  it('uses the latest human reply when changing or releasing a nomination', async () => {
+    const f = hostFixture(human('one', 'Example Alpha，这次用 Kimi 写初稿。'))
+    await f.execute('work_open', { project: 'Example Alpha' })
+    await f.execute('work_plan', { ...header, steps: [writer] })
+    const args = { jid: firstTask.jid, revision: 1, stepId: 'write', reason: '用户改派',
+      executor: { kind: 'bridge', agentId: 'codex', provider: 'openai', model: 'gpt-test', reasoningEffort: 'high' } }
+    await expect(f.execute('work_reassign', { ...args, requestQuote: '可以换人' })).rejects.toThrow('真人')
+    f.state.messages.push(human('review', '让 Codex 复核。'))
+    await expect(f.execute('work_reassign', { ...args, requestQuote: '让 Codex' })).rejects.toThrow('真人')
+    f.state.messages.push(human('two', '这篇改用 Codex。'))
+    await f.execute('work_reassign', { ...args, requestQuote: '这篇改用 Codex' })
+    expect(f.engine.reassignStep.mock.lastCall?.[2]).toMatchObject({ requestedAgentId: 'codex' })
+    f.state.messages.push(human('three', '可以换人，你来选。'))
+    await f.execute('work_reassign', { ...args, requestQuote: '可以换人，你来选。' })
+    expect(f.engine.reassignStep.mock.lastCall?.[2]).toMatchObject({ releaseRequestedAgent: true })
+  })
+
+  it('passes a text job through the planner when enabled preferences may apply', async () => {
+    const f = hostFixture(human('one', formalNotice))
+    vi.spyOn(f.host.ledger, 'settings').mockResolvedValue({ enabled: ['kimi'], checks: {}, workTags: { kimi: ['写作'] } })
+    const result = await f.execute('work_open', { project: 'Example Alpha', formalText: { filename: 'notice.txt', instructions: '制作' } })
+    expect(result).toMatchObject({ status: 'opened', nextAction: expect.stringContaining('工作标签') })
+    expect(f.savePlan).not.toHaveBeenCalled()
   })
 })
 

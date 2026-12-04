@@ -107,6 +107,7 @@ interface FlowStep {
   title: string;
   role: string;
   state: string;
+  requestedAgentId?: string;
   plannedAgent: string;
   requested?: FlowRunConfiguration;
   dependencies: string[];
@@ -124,6 +125,7 @@ interface FlowStep {
   instruction?: string;
 }
 interface FlowAttempt {
+  selectionReason?: string;
   routeReason?: string;
   id: string;
   state: string;
@@ -190,6 +192,7 @@ interface OfficeAgent {
   id: string;
   name: string;
   capabilities: string[];
+  workTags?: string[];
   executionConfigurations?: {
     provider: string;
     model: string;
@@ -304,6 +307,11 @@ interface StepSpec {
     reasoningEffort?: string;
   };
   alternateExecutors?: StepSpec['executor'][];
+  /** `requestedAgentId` is verified by the host. `workTags` describe the step's work. */
+  routing?: {
+    requestedAgentId?: string;
+    workTags?: string[];
+  };
   /** Execution budget passed to Bridge, in seconds. */
   bridgeTimeoutSeconds?: number;
   dependencies: string[];
@@ -343,6 +351,8 @@ interface PlanVersion {
     stepId: string;
     attemptId?: string;
     executor: StepSpec['executor'];
+    requestedAgentId?: string;
+    releaseRequestedAgent?: true;
   };
 }
 interface RunIdentity {
@@ -486,6 +496,7 @@ interface Dispatch {
   artifacts: OfficeArtifact[];
   reviewArtifacts: OfficeArtifact[];
   outputLocation: string;
+  selectionReason?: string;
   routeReason?: string;
   requiresCheckpoints?: boolean;
   resumeCheckpoints?: Pick<OfficeWorkVersion, 'artifact' | 'covered' | 'pending'>[];
@@ -627,6 +638,7 @@ type CheckpointConsumer = (actual: ActualRun, input: WorkCheckpointInput) => Pro
 interface SettingState {
   enabled: string[];
   checks: Record<string, NonNullable<OfficeAgent['check']>>;
+  workTags?: Record<string, string[]>;
 }
 type SettingAccess = {
   read(): Promise<SettingState>;
@@ -643,6 +655,7 @@ declare class OfficeBridge {
   private discovery;
   list(): Promise<OfficeAgent[]>;
   set(id: string, enabled: boolean): Promise<boolean>;
+  setAgentTags(id: string, tags: string[]): Promise<true>;
   probe(id: string): Promise<true>;
   private probeOnce;
   available(id?: string): Promise<{
@@ -1017,6 +1030,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'aiwsOffice/snapshot': (sessionId: SessionId, fresh?: boolean) => Promise<TaskSnapshot>;
     'aiwsOffice/listAgents': () => Promise<OfficeAgent[]>;
     'aiwsOffice/setAgent': (id: string, enabled: boolean) => Promise<boolean>;
+    'aiwsOffice/setAgentTags': (id: string, tags: string[]) => Promise<boolean>;
     'aiwsOffice/probeAgent': (id: string) => Promise<boolean>;
     'aiwsOffice/openFile': (sessionId: SessionId, id: string) => Promise<boolean>;
   }
@@ -1033,6 +1047,7 @@ declare class OfficeRemote extends TypertRemoteService {
   snapshot(sessionId: SessionId, fresh: boolean | undefined, signal: AbortSignal): Promise<TaskSnapshot>;
   listAgents(): Promise<OfficeAgent[]>;
   setAgent(id: string, enabled: boolean): Promise<boolean>;
+  setAgentTags(id: string, tags: string[]): Promise<true>;
   probeAgent(id: string): Promise<true>;
   openFile(sessionId: SessionId, id: string, signal: AbortSignal): Promise<boolean>;
   private owner;

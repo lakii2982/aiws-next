@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import packageMetadata from '../../package.json' with { type: 'json' }
-import type { OfficeAgent } from '../office-client/contract.ts'
+import { normalizeWorkTags, type OfficeAgent } from '../office-client/contract.ts'
 import type { ActualRun, Dispatch, RunAcceptance, RunObservation, StepSpec, WorkCheckpointInput } from './engine.ts'
 import { pinFile, sha256, type OfficeFiles, type WorkPackage } from './files.ts'
 import { fileCapabilities, type FileCapability } from './file-capabilities.ts'
@@ -174,6 +174,7 @@ const bridgeCall = (server: string, tool: string, input: object, env: NodeJS.Pro
 export interface SettingState {
   enabled: string[]
   checks: Record<string, NonNullable<OfficeAgent['check']>>
+  workTags?: Record<string, string[]>
 }
 type SettingAccess = {
   read(): Promise<SettingState>
@@ -227,13 +228,15 @@ export class OfficeBridge {
 
   async list(): Promise<OfficeAgent[]> {
     const state = await this.settings.read()
+    const workTags = new Map(Object.entries(state.workTags ?? {}))
     let available = true
     const agents = await this.discovery().catch(() => { available = false; return this.agents })
-    const rows = new Map(agents.map(agent => [agent.agent, {
+    const rows = new Map<string, OfficeAgent>(agents.map(agent => [agent.agent, {
       id: agent.agent, name: agent.label, enabled: state.enabled.includes(agent.agent),
       available: available && agent.available,
       preferredProtocol: bridgeProtocol(agent.protocol), protocol: state.checks[agent.agent]?.protocol,
       capabilities: agent.strengths ? [agent.strengths] : [], check: state.checks[agent.agent],
+      workTags: workTags.get(agent.agent),
       executionConfigurations: advertisedCapabilities(agent).configurations.map(config => ({
         provider: config.provider, model: config.model, reasoningEffort: config.reasoning_effort,
       })),
@@ -242,9 +245,10 @@ export class OfficeBridge {
         capability: item.capability, evidenceId: item.evidence_id,
       })) : [],
     }]))
-    for (const id of state.enabled) {
-      if (!rows.has(id)) rows.set(id, { id, name: id, enabled: true, available: false, preferredProtocol: undefined,
-        protocol: state.checks[id]?.protocol, capabilities: [], check: state.checks[id], executionConfigurations: [], checkpoints: undefined, fileCapabilities: [] })
+    for (const id of new Set([...state.enabled, ...workTags.keys()])) {
+      if (!rows.has(id)) rows.set(id, { id, name: id, enabled: state.enabled.includes(id), available: false, preferredProtocol: undefined,
+        protocol: state.checks[id]?.protocol, capabilities: [], check: state.checks[id], workTags: workTags.get(id),
+        executionConfigurations: [], checkpoints: undefined, fileCapabilities: [] })
     }
     return [...rows.values()]
   }
@@ -253,6 +257,19 @@ export class OfficeBridge {
     if (enabled && !(await this.discovery()).some(agent => agent.agent === id && agent.available)) throw new Error('这个代理当前不可接入')
     await this.settings.update(state => {
       state.enabled = enabled ? [...new Set([...state.enabled, id])] : state.enabled.filter(agent => agent !== id)
+    })
+    return true
+  }
+
+  async setAgentTags(id: string, tags: string[]): Promise<true> {
+    const normalized = normalizeWorkTags(tags)
+    await this.settings.update(state => {
+      if (normalized.length) {
+        state.workTags = { ...state.workTags, [id]: normalized }
+      } else if (state.workTags && Object.hasOwn(state.workTags, id)) {
+        delete state.workTags[id]
+        if (!Object.keys(state.workTags).length) delete state.workTags
+      }
     })
     return true
   }

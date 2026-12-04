@@ -29,6 +29,8 @@ export interface StepSpec {
   instructions: string
   executor: { kind: 'dsh' | 'bridge'; agentId?: string; provider?: string; model?: string; reasoningEffort?: string }
   alternateExecutors?: StepSpec['executor'][]
+  /** `requestedAgentId` is verified by the host. `workTags` describe the step's work. */
+  routing?: { requestedAgentId?: string; workTags?: string[] }
   /** Execution budget passed to Bridge, in seconds. */
   bridgeTimeoutSeconds?: number
   dependencies: string[]
@@ -57,7 +59,9 @@ export interface PlanVersion {
   reason: string
   stepIds: string[]
   delivery?: DeliveryPlan
-  reassignment?: { stepId: string; attemptId?: string; executor: StepSpec['executor'] }
+  reassignment?: {
+    stepId: string; attemptId?: string; executor: StepSpec['executor']; requestedAgentId?: string; releaseRequestedAgent?: true
+  }
 }
 
 export interface RunIdentity { taskId: string; stepId: string; attemptId: string }
@@ -176,6 +180,7 @@ export interface Dispatch {
   artifacts: OfficeArtifact[]
   reviewArtifacts: OfficeArtifact[]
   outputLocation: string
+  selectionReason?: string
   routeReason?: string
   requiresCheckpoints?: boolean
   resumeCheckpoints?: Pick<OfficeWorkVersion, 'artifact' | 'covered' | 'pending'>[]
@@ -285,6 +290,8 @@ export interface OfficeStore {
 }
 
 export interface OfficeExecutor {
+  /** Bridge configurations that may be considered. `available` still checks the individual dispatch. */
+  routeCandidates?(dispatch: Dispatch): Promise<Array<{ executor: StepSpec['executor']; workTags: string[] }>>
   available(dispatch: Dispatch): Promise<{ available: boolean; reason?: string }>
   start(dispatch: Dispatch, accepted?: RunAcceptance): Promise<RunObservation>
   inspect(dispatch: Dispatch, actual?: ActualRun): Promise<RunObservation>
@@ -339,6 +346,34 @@ function identical(a: unknown, b: unknown): boolean {
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function routeAgentId(executor: StepSpec['executor']): string | undefined {
+  return executor.kind === 'dsh' ? 'native' : executor.agentId === 'native' ? undefined : executor.agentId
+}
+
+function explicitConfiguration(executor: StepSpec['executor']): boolean {
+  return Boolean(executor.provider?.trim() && executor.model?.trim() && !/astra/iu.test(executor.model)
+    && executor.reasoningEffort?.trim() && (executor.kind !== 'bridge' || executor.agentId?.trim()))
+}
+
+function normalizedWorkTags(tags: readonly string[]): Set<string> {
+  return new Set(tags.map(tag => tag.normalize('NFKC').trim().toLowerCase()).filter(Boolean))
+}
+
+function nativeOnlyRoute(step: StepSpec): boolean {
+  return Boolean(step.native || step.inputScope === 'fixed' || step.baseViews?.length)
+}
+
+function allowsDiscoveredBridgeRoute(dispatch: Dispatch): boolean {
+  const { step } = dispatch
+  const plannedBridge = [step.executor, ...(step.alternateExecutors ?? [])]
+    .some(executor => executor.kind === 'bridge' && explicitConfiguration(executor))
+  if (!plannedBridge) return false
+  const nativeFixedInputs = step.executor.kind === 'dsh' && step.inputScope !== 'live'
+    && (dispatch.artifacts.length || dispatch.materials.length)
+  return !(nativeOnlyRoute(step) || nativeFixedInputs || dispatch.reviewArtifacts.length || step.review?.length
+    || step.trustedReviewRequirements || step.reviewCoverageRequirements?.length)
 }
 
 function currentSteps(task: OfficeTask): OfficeStep[] {
@@ -512,9 +547,7 @@ function validatePlan(task: OfficeTask, plan: PlanInput): void {
     if (step.orderOnlyDependencies?.some(id => !step.dependencies.includes(id) || dataReferences(step).some(ref => ref.stepId === id))) {
       invalid(`步骤 ${step.id} 的纯顺序依赖必须在 dependencies 中，且不能同时声明数据引用`)
     }
-    if (step.alternateExecutors?.some(candidate => !['dsh', 'bridge'].includes(candidate.kind)
-      || !candidate.provider?.trim() || !candidate.model?.trim() || /astra/iu.test(candidate.model)
-      || !candidate.reasoningEffort?.trim() || (candidate.kind === 'bridge' && !candidate.agentId?.trim()))) {
+    if (step.alternateExecutors?.some(candidate => !['dsh', 'bridge'].includes(candidate.kind) || !explicitConfiguration(candidate))) {
       invalid(`步骤 ${step.id} 的备选执行者需要具体入口、非 Astra 模型和推理强度`)
     }
     if (step.bridgeTimeoutSeconds !== undefined && (!Number.isInteger(step.bridgeTimeoutSeconds)
@@ -651,7 +684,9 @@ async function reusableStep(
     if (!attempt?.actual) continue
     const { dispatch, artifacts } = attempt
     const allowed = [spec.executor, ...(spec.alternateExecutors ?? [])]
-    if (!allowed.some(candidate => identical(candidate, dispatch.step.executor))
+    // New attempts persist the engine's selection, including catalog routes.
+    // Legacy attempts have only the routes explicitly listed in their plan.
+    if ((!dispatch.selectionReason && !allowed.some(candidate => identical(candidate, dispatch.step.executor)))
       || !sameExecution({ ...dispatch.step, executor: spec.executor }, spec)) continue
     if (spec.materials.length !== dispatch.materials.length || !spec.materials.every((id, index) => {
       const current = task.materials.find((material) => material.id === id)
@@ -769,7 +804,7 @@ function pinnedCheckpoint(task: OfficeTask, ref: CheckpointInputRef): OfficeWork
 }
 
 function sameCheckpointSourceScope(current: StepSpec, dispatch: Dispatch): boolean {
-  const scope = ({ title, executor, alternateExecutors, bridgeTimeoutSeconds, native, inputs, review, checkpointInputs, ...rest }: StepSpec) => ({
+  const scope = ({ title, executor, alternateExecutors, routing, bridgeTimeoutSeconds, native, inputs, review, checkpointInputs, ...rest }: StepSpec) => ({
     ...rest,
     inputs: inputs?.map(({ versionId, ...ref }) => ref),
     review: review?.map(({ versionId, ...ref }) => ref),
@@ -1176,14 +1211,14 @@ export class OfficeEngine {
 
   reassignStep(id: string, revision: number, change: {
     stepId: string; attemptId?: string; executor: StepSpec['executor']; reason: string
+    requestedAgentId?: string; releaseRequestedAgent?: true
   }): Promise<OfficeTask> {
-    const { stepId, attemptId, executor, reason } = change
-    if (!reason.trim() || !executor.provider?.trim() || !executor.model?.trim()
-      || /astra/iu.test(executor.model) || !executor.reasoningEffort?.trim()
-      || (executor.kind === 'bridge' && !executor.agentId?.trim())) invalid('请指定改派原因、执行入口、非 Astra 模型及推理强度')
+    const { stepId, attemptId, executor, reason, requestedAgentId, releaseRequestedAgent } = change
+    if (!reason.trim() || !explicitConfiguration(executor)) invalid('请指定改派原因、执行入口、非 Astra 模型及推理强度')
+    if (requestedAgentId !== undefined && releaseRequestedAgent) invalid('点名新的执行器与解除点名需要分别处理')
     return this.edit(id, undefined, async (task) => {
       if (!task.plan || !Number.isSafeInteger(revision) || revision < 1 || revision > task.revision) invalid('计划或修订无效')
-      const operation = { stepId, attemptId, executor }
+      const operation = { stepId, attemptId, executor, requestedAgentId, releaseRequestedAgent }
       const previous = [...task.planHistory, task.plan].find(plan =>
         plan.reassignment?.stepId === stepId && plan.reassignment.attemptId === attemptId)
       if (previous) {
@@ -1200,8 +1235,16 @@ export class OfficeEngine {
           && step.attempts.some(entry => entry !== attempt && !terminal(entry.state)))) {
         blocked('目标或原尝试已变化，请回读当前步骤并核对原运行')
       }
-      if (identical(executor, target.spec.executor)) invalid('相同执行配置请使用步骤重试')
+      const priorName = target.spec.routing?.requestedAgentId
+      const name = releaseRequestedAgent ? undefined : requestedAgentId ?? priorName
+      if (name !== undefined && name !== routeAgentId(executor)) blocked(`执行器须符合真人点名 ${name}`)
+      if (executor.kind === 'bridge' && nativeOnlyRoute(target.spec)) blocked('此步骤需要 DSH 原生执行入口')
+      if (identical(executor, target.spec.executor) && name === priorName && !target.spec.routing?.workTags?.length) {
+        invalid('相同执行配置请使用步骤重试')
+      }
       const spec: StepSpec = { ...target.spec, executor: structuredClone(executor) }
+      if (name) spec.routing = { requestedAgentId: name }
+      else delete spec.routing
       delete spec.alternateExecutors
       const dispatch = attempt?.dispatch ?? (readiness(task, target, true).status === 'ready' ? this.dispatchFor(task, target) : undefined)
       if (dispatch) {
@@ -1347,21 +1390,60 @@ export class OfficeEngine {
     }
   }
 
+  private async routesFor(dispatch: Dispatch) {
+    const { step } = dispatch
+    const requested = step.routing?.requestedAgentId
+    const workTags = [...normalizedWorkTags(step.routing?.workTags ?? [])]
+    const planned = [step.executor, ...(step.alternateExecutors ?? [])]
+      .filter(executor => !nativeOnlyRoute(step) || executor.kind === 'dsh')
+      .filter(executor => !requested || routeAgentId(executor) === requested)
+    const defaults = planned.map(executor => ({ executor, matchedTags: [] as string[] }))
+    const needsCatalogue = requested ? requested !== 'native' && !planned.length : workTags.length > 0
+    if (!needsCatalogue || !this.executor.routeCandidates || !allowsDiscoveredBridgeRoute(dispatch)) return { candidates: defaults }
+    try {
+      const catalogue = await this.executor.routeCandidates(dispatch)
+      const tagsByAgent = new Map<string, Set<string>>()
+      const discovered = new Map<string, StepSpec['executor']>()
+      const plannedAgents = new Set(planned.map(routeAgentId))
+      for (const { executor, workTags: configuredTags } of catalogue) {
+        const id = routeAgentId(executor)
+        if (executor.kind !== 'bridge' || !id || (requested && id !== requested) || !explicitConfiguration(executor)) continue
+        const tags = tagsByAgent.get(id) ?? new Set<string>()
+        for (const tag of normalizedWorkTags(configuredTags)) tags.add(tag)
+        tagsByAgent.set(id, tags)
+        // Catalog tags prefer the plan's chosen model when the agent is already listed.
+        if (!plannedAgents.has(id)) discovered.set(canonical(executor)!, executor)
+      }
+      const matchTags = (executor: StepSpec['executor']) => ({
+        executor,
+        matchedTags: workTags.filter(tag => tagsByAgent.get(routeAgentId(executor) ?? '')?.has(tag)),
+      })
+      const extra = [...discovered.keys()].sort().map(key => matchTags(discovered.get(key)!))
+        .filter(candidate => requested || candidate.matchedTags.length)
+      return { candidates: [...planned.map(matchTags), ...extra].sort((a, b) => b.matchedTags.length - a.matchedTags.length) }
+    } catch (error) {
+      return { candidates: defaults, catalogueError: `执行器目录检查失败：${message(error)}` }
+    }
+  }
+
   private async launchBlocker(dispatch: Dispatch, chooseRoute = false): Promise<string | undefined> {
     for (const artifact of [...dispatch.artifacts, ...dispatch.reviewArtifacts, ...(dispatch.resumeCheckpoints ?? []).map(batch => batch.artifact)]) {
       if (!await this.verify(artifact)) return `输入产物 ${artifact.key} 的版本 ${artifact.versionId} 不可读取或内容变化`
     }
     // Pick once before the claim. The subsequent submission checks only the frozen route.
-    const primary = dispatch.step.executor
-    const candidates = chooseRoute ? [primary, ...(dispatch.step.alternateExecutors ?? [])] : [primary]
+    const { candidates, catalogueError } = chooseRoute ? await this.routesFor(dispatch)
+      : { candidates: [{ executor: dispatch.step.executor, matchedTags: [] }], catalogueError: undefined }
+    const requested = chooseRoute ? dispatch.step.routing?.requestedAgentId : undefined
     const reasons: string[] = []
-    for (const candidate of candidates) {
+    for (const { executor, matchedTags } of candidates) {
       try {
-        const availability = await this.executor.available({ ...dispatch, step: { ...dispatch.step, executor: candidate } })
+        const availability = await this.executor.available({ ...dispatch, step: { ...dispatch.step, executor } })
         if (availability.available) {
-          if (reasons.length) {
-            dispatch.step.executor = candidate
-            dispatch.routeReason = reasons.join('、')
+          if (chooseRoute) {
+            dispatch.step.executor = executor
+            dispatch.selectionReason = requested ? `真人点名：${requested}`
+              : matchedTags.length ? `匹配任务标签：${matchedTags.join('、')}` : '符合步骤能力与执行条件'
+            if (reasons.length) dispatch.routeReason = reasons.join('、')
           }
           return
         }
@@ -1370,7 +1452,9 @@ export class OfficeEngine {
         reasons.push(`执行者检查失败：${message(error)}`)
       }
     }
-    return reasons.join('、')
+    if (catalogueError) reasons.push(catalogueError)
+    const details = reasons.join('、') || (nativeOnlyRoute(dispatch.step) ? '此步骤需要 DSH 原生执行入口' : '没有符合本步骤要求的显式执行配置')
+    return requested ? `指定执行器 ${requested} 无法派工：${details}` : details
   }
 
   private launchKey(taskId: string, stepId: string): string {

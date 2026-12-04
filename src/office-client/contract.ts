@@ -79,6 +79,7 @@ export interface FlowStep {
   title: string
   role: string
   state: string
+  requestedAgentId?: string
   plannedAgent: string
   requested?: FlowRunConfiguration
   dependencies: string[]
@@ -93,6 +94,7 @@ export interface FlowStep {
 }
 
 export interface FlowAttempt {
+  selectionReason?: string
   routeReason?: string
   id: string
   state: string
@@ -137,6 +139,7 @@ export interface OfficeAgent {
   id: string
   name: string
   capabilities: string[]
+  workTags?: string[]
   executionConfigurations?: { provider: string; model: string; reasoningEffort: string }[]
   checkpoints?: 1
   fileCapabilities?: { capability: string; evidenceId: string }[]
@@ -145,4 +148,8 @@ export interface OfficeAgent {
   protocol?: string
   preferredProtocol?: string
   check?: { state: 'connected' | 'unavailable' | 'unverified'; at: string; protocol?: string; version?: string; message?: string }
+}
+
+export function normalizeWorkTags(tags: string[]): string[] {
+  return [...new Set(tags.map(tag => tag.trim()).filter(Boolean))]
 }
