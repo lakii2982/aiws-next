@@ -42,7 +42,7 @@ Core 使用 Python 3.11 及以上版本。默认由 `uv` 按包内锁文件准�
 
 原生执行者可读取已授权的飞书视图，或在仅使用固定文件的步骤中处理资料。外部代理通过包内 Bridge 调用本机已安装并登录的 CLI。DSH 按步骤选择能证明实际生效的非 Astra 模型和推理强度的入口。外部 CLI 的宿主权限由运行它的环境决定。
 
-### 设置工作标签与本次点名
+### v0.5.0 新增工作标签与本次点名
 
 在本机 DSH 打开「设置 → 本地代理」，点击「添加」启用需要的代理。点击「编辑标签」，每行填写一个常交给该代理的工作，例如「表格复核」，再点击「保存标签」。多个代理可使用同一个标签。清空后保存即可移除标签，没有标签也可以派工。
 
@@ -65,6 +65,6 @@ pnpm check
 
 ## English
 
-AI Workspace NEXT is an independent DeepSeek Harness plugin for delegating office work, inspecting its progress, reviewing outputs in a separate run, and delivering the verified file to the original conversation. Enable **Custom plugin indexes**, add the index URL above in **Plugins → Discover**, and select `aiws-next`. Configure the workspace path before opening the controller preset. Version 0.4.0 bundles Core and Agent Bridge. Local CLI delegation uses an installed provider CLI with verifiable model and reasoning settings.
+AI Workspace NEXT is an independent DeepSeek Harness plugin for delegating office work, inspecting its progress, reviewing outputs in a separate run, and delivering the verified file to the original conversation. Enable **Custom plugin indexes**, add the index URL above in **Plugins → Discover**, and select `aiws-next`. Configure the workspace path before opening the controller preset. Core and Agent Bridge have shipped with the plugin since v0.4.0. In v0.5.0, you can give local agents work tags, name an agent for a specific step, and see the selection reason and actual worker in the task graph. Local CLI delegation uses an installed provider CLI with verifiable model and reasoning settings.
 
 [MIT License](LICENSE)
