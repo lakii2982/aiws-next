@@ -78,21 +78,37 @@ function configurationLabel(config: FlowRunConfiguration) {
     config.reasoningEffort && `推理强度 ${config.reasoningEffort}`].filter(Boolean).join(' · ')
 }
 
+const confirmedRunStates = new Set(['running', 'succeeded', 'success', 'completed', 'done'])
+
+function hasConfirmedRun(attempt: FlowAttempt) {
+  return Boolean(attempt.startedAt || confirmedRunStates.has(attempt.state))
+}
+
+function AttemptAgent({ attempt }: { attempt: FlowAttempt }) {
+  if (!attempt.agent) return null
+  return <span title={attempt.agent}>
+    {hasConfirmedRun(attempt) ? '实际代理' : '受理入口'} {attempt.agent}{attempt.protocol && ` · ${protocolLabel(attempt.protocol)}`}
+  </span>
+}
+
 function Attempt({ attempt, openFile }: { attempt: FlowAttempt; openFile: OpenFile }) {
   const review = attempt.review
+  const actualConfig = attempt.actualConfig
+  const observedConfiguration = actualConfig && (actualConfig.model || actualConfig.reasoningEffort || actualConfig.evidence)
   return <li>
     <strong>{statusLabel(attempt.state)}</strong>
-    <span>尝试 <code>{attempt.id}</code>{attempt.runId && <> · 运行 <code>{attempt.runId}</code></>}</span>
-    {attempt.agent && <span>实际代理 {attempt.agent}{attempt.protocol && ` · ${protocolLabel(attempt.protocol)}`}</span>}
+    <span>尝试 <code>{attempt.id}</code>{attempt.runId && <> · {hasConfirmedRun(attempt) ? '运行编号' : '入口编号'} <code>{attempt.runId}</code></>}</span>
+    <AttemptAgent attempt={attempt} />
+    {attempt.selectionReason && <span>选派依据 {attempt.selectionReason}</span>}
     {attempt.routeReason && <span>选用备选入口的原因 {attempt.routeReason}</span>}
     {attempt.requested && <span>请求配置 {configurationLabel(attempt.requested) || '待核实'}</span>}
-    {attempt.actualConfig ? <>
-      <span>{attempt.actualConfig.verificationStage === 'before_prompt' ? '启动前确认的配置' : '实际配置'} {configurationLabel(attempt.actualConfig) || '待核实'}</span>
-      {attempt.actualConfig.evidence && <span>配置证据 <code>{attempt.actualConfig.evidence}</code>
-        {attempt.actualConfig.verifiedAt && <> · <time dateTime={attempt.actualConfig.verifiedAt}>{formatTime(attempt.actualConfig.verifiedAt)}</time></>}</span>}
-      {!attempt.actualConfig.model && <span>实际模型待核实</span>}
-      {!attempt.actualConfig.reasoningEffort && <span>实际推理强度待核实</span>}
-    </> : attempt.requested && attempt.runId && <span>实际配置待核实</span>}
+    {actualConfig && observedConfiguration ? <>
+      <span>{actualConfig.verificationStage === 'before_prompt' ? '启动前确认的配置' : '实际配置'} {configurationLabel(actualConfig) || '待核实'}</span>
+      {actualConfig.evidence && <span>配置证据 <code>{actualConfig.evidence}</code>
+        {actualConfig.verifiedAt && <> · <time dateTime={actualConfig.verifiedAt}>{formatTime(actualConfig.verifiedAt)}</time></>}</span>}
+      {!actualConfig.model && <span>实际模型待核实</span>}
+      {!actualConfig.reasoningEffort && <span>实际推理强度待核实</span>}
+    </> : attempt.runId && <span>实际配置待核实</span>}
     {attempt.claimedAt && <span>认领于 <time dateTime={attempt.claimedAt}>{formatTime(attempt.claimedAt)}</time></span>}
     {attempt.submittedAt && <span>开始提交于 <time dateTime={attempt.submittedAt}>{formatTime(attempt.submittedAt)}</time></span>}
     {attempt.acceptedAt && <span>受理于 <time dateTime={attempt.acceptedAt}>{formatTime(attempt.acceptedAt)}</time></span>}
@@ -150,6 +166,7 @@ function StepDetail({ step, task, priority, openFile, onClose }: {
       <p>{roleLabel(step.role)} · {statusLabel(displayedState(step, task.phase))}{priority && ' · 当前优先'}</p></div>
       <button className="aiws-office-button" type="button" onClick={onClose}>关闭详情</button></header>
     <dl className="aiws-office-facts">
+      {step.requestedAgentId && <><dt>本次点名</dt><dd>{step.requestedAgentId === 'native' ? 'DSH 子代理' : step.requestedAgentId}</dd></>}
       <dt>计划代理</dt><dd>{step.plannedAgent}</dd>
       {step.requested && <><dt>计划配置</dt><dd>{configurationLabel(step.requested) || '待核实'}</dd></>}
       <dt>前置步骤</dt><dd>{step.dependencies.map(name).join('、') || '无'}</dd>
@@ -254,8 +271,9 @@ export function TaskGraph({ task, openFile, initialStep }: { task: FlowTask; ope
   const priorityStep = preferred?.stepId ?? preferred?.current?.stepId
   function card(step: FlowStep) {
     const point = points.get(step.id)
-    const actual = step.attempts.findLast(attempt => attempt.agent)
     const state = displayedState(step, task.phase)
+    const attempt = step.attempts.at(-1)
+    const showingAttempt = attempt && (attempt.state === state || confirmedRunStates.has(state) || state === 'failed')
     return <button type="button" className="aiws-office-node" key={step.id} aria-pressed={step.id === selection}
       data-tone={stateTone(state)}
       style={point && { left: point.x, top: point.y, width: CARD_WIDTH, height: CARD_HEIGHT }}
@@ -263,7 +281,7 @@ export function TaskGraph({ task, openFile, initialStep }: { task: FlowTask; ope
       <span className="aiws-office-node-state">{statusLabel(state)}{step.id === priorityStep && ' · 当前优先'}</span>
       <strong title={step.title}>{step.title}</strong>
       <span title={step.plannedAgent}>计划 {step.plannedAgent}</span>
-      {actual?.agent && <span title={actual.agent}>实际 {actual.agent}{actual.protocol && ` · ${protocolLabel(actual.protocol)}`}</span>}
+      {showingAttempt && <AttemptAgent attempt={attempt} />}
     </button>
   }
   const detail = selected && <StepDetail key={selected.id} step={selected} task={task} priority={selected.id === priorityStep}

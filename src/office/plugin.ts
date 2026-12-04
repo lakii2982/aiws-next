@@ -35,7 +35,7 @@ const controllerInstructions = [
   '真人在原对话调整先看哪项时，优先调用 work_priority。填写原话和现有交付项 stepId、key，保留正式交付范围和在途运行。根据 graph.workResults 确认是否已有可打开的工作版本，并说明已核范围、出处和缺口。工作版本可在原任务查看，正式版仍以交付回执为准。',
   '直接按真人的明确控制指令调用 work_control。确需澄清控制意图时才用 control:任务号:当前修订号选择卡，选项使用适用于当前阶段的动作及「保持当前状态」：active 只给暂停或终止，awaiting-authorization 与 paused 给按当前计划执行或终止。控制卡不得使用泛用 next ID。',
   '需要固定版本的附件和本地文件使用材料 ID，按需用 work_materials 登记。用 work_evidence 有界查看已登记版本，按证据安排补证、重做或独立复核。指定的飞书多维表格视图用 baseViews 登记 id、baseToken、tableId、viewId 和 fieldIds，在售等筛选用 requiredSelect 约定 fieldId 和 option。派给能逐页回读该视图的原生入口。需要指定文件能力时用 fileCapabilities 按需探测。换版时用 replace 指向旧材料 ID 并说明用户给出的原因。',
-  '用 work_plan 保存完整计划。步骤 ID、输出 key 用字母开头的英文短名。互不依赖的材料分析可并行。用 work_agents 查实际入口，给每个新执行步骤显式指定 executor.kind、provider、model、reasoningEffort。子代理使用可核验的非 Astra 配置，能力相当优先原生。外部工具或模型有明确收益且入口可核验时再用 Bridge。可替换的工作用 alternateExecutors 按适配程度登记合格备选，用户指定唯一入口时只填该入口。较长 Bridge 步骤按材料量显式设置 bridgeTimeoutSeconds，已完成的批次先回传。',
+  '用 work_plan 保存完整计划。步骤 ID、输出 key 用字母开头的英文短名。互不依赖的材料分析可并行。用 work_agents 查实际入口，给每个新执行步骤显式指定 executor.kind、provider、model、reasoningEffort。子代理使用可核验的非 Astra 配置，将本步骤与 work_agents 返回的 workTags 按语义匹配，routing.workTags 填相符的原标签，标签只表示偏好。真人点名时将 routing.requestedAgentId 绑定到点名的步骤，requestQuote 引用指派原话（native 是 DSH 原生，dsh 是外部 CLI）。只有真人指派才标为点名。点名不可用时解释原因、等待用户选择；用户明确换人可用 work_reassign 的 requestQuote。未配置标签时按实际能力选取。依赖当前 DSH 会话权限或业务工具的步骤保留在 DSH。能由本地代理独立完成的步骤，计划中列出已核验的本地代理入口。可替换的工作用 alternateExecutors 按适配程度登记合格备选，用户指定唯一入口时只填该入口。较长 Bridge 步骤按材料量显式设置 bridgeTimeoutSeconds，已完成的批次先回传。',
   'text 输出提交文本，file 输出约定文件名。汇总要消费上游全部输出时传 inputs: "all-dependency-outputs"，特定文件则用固定 inputs。需要更早做出工作文件时，让生产者用 step_update 登记有来源的实际批次。让制作步骤用 checkpointInputs 引用生产者 stepId、key 和最低 covered 范围，用 workFor 指向面向用户的交付项。制作步骤只有一个工作文件输出，正式链仍等待完整结果及独立复核。',
   '以 work_plan 和 work_status 回执中的 graph.phase、步骤状态与实际运行编号为准。awaiting-authorization 时直接展示完整计划并结束本轮，不要自动追加确认卡或泛用选择题。真人随后明确放行，或主动要求选择执行方式时，才使用绑定任务与修订的确认卡。paused 时可补材料或改计划，这两种状态收到明确放行后才用 work_control(continue)。stopped 保持终止。active 可能正在排队或执行，尚无运行编号时只说已排程。',
   '调整计划前读取 work_status 的 graph.revision、plan.steps、plan.results 和 plan.delivery。work_plan 的 revision 用 graph.revision。新增补证、修订或独立复核时，传 edit.basePlanRevision 和 edit.steps，只列有变动的步骤。修订或复核指定版本时复制 stepId、key 和完整 versionId。复核用 review 指向受检版本。只改一个未提交或确认失败、取消、未启动的步骤时，使用 work_reassign 和图中的实际步骤版本 ID，已有尝试时一并提交尝试 ID。执行入口受理以真实运行 ID 为准，已经提交且原运行待确认时须先对账。',
@@ -52,6 +52,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'aiwsOffice/snapshot': (sessionId: SessionId, fresh?: boolean) => Promise<TaskSnapshot>
     'aiwsOffice/listAgents': () => Promise<OfficeAgent[]>
     'aiwsOffice/setAgent': (id: string, enabled: boolean) => Promise<boolean>
+    'aiwsOffice/setAgentTags': (id: string, tags: string[]) => Promise<boolean>
     'aiwsOffice/probeAgent': (id: string) => Promise<boolean>
     'aiwsOffice/openFile': (sessionId: SessionId, id: string) => Promise<boolean>
   }
@@ -86,6 +87,15 @@ class OfficeRemote extends TypertRemoteService {
     this.agentId(id)
     if (typeof enabled !== 'boolean') throw new RemoteError('gateway/bad-request', '代理状态无效', {})
     return (await this.host()).bridge.set(id, enabled)
+  }
+
+  async setAgentTags(id: string, tags: string[]) {
+    this.owner()
+    this.agentId(id)
+    if (!Array.isArray(tags) || !tags.every(tag => typeof tag === 'string' && !/[\r\n]/u.test(tag.trim()))) {
+      throw new RemoteError('gateway/bad-request', '工作标签格式无效。每行填写一个标签。', {})
+    }
+    return (await this.host()).bridge.setAgentTags(id, tags)
   }
 
   async probeAgent(id: string) {
@@ -131,7 +141,7 @@ class OfficeRemote extends TypertRemoteService {
 }
 
 const remoteInitializers: ((this: OfficeRemote) => void)[] = []
-function remote<K extends 'snapshot' | 'listAgents' | 'setAgent' | 'probeAgent' | 'openFile'>(
+function remote<K extends 'snapshot' | 'listAgents' | 'setAgent' | 'setAgentTags' | 'probeAgent' | 'openFile'>(
   name: K,
   decorate: (method: OfficeRemote[K], context: ClassMethodDecoratorContext<OfficeRemote, OfficeRemote[K]>) => void = Remote,
 ) {
@@ -144,6 +154,7 @@ function remote<K extends 'snapshot' | 'listAgents' | 'setAgent' | 'probeAgent' 
 remote('snapshot', Remote({ resources: { session: (sessionId: SessionId) => sessionId } }))
 remote('listAgents')
 remote('setAgent')
+remote('setAgentTags')
 remote('probeAgent')
 remote('openFile', Remote({ resources: { session: (sessionId: SessionId) => sessionId } }))
 

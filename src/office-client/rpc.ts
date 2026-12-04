@@ -20,6 +20,8 @@ export const officeRpc = {
     call<OfficeAgent[]>(rpc, 'listAgents', {}, signal),
   setAgent: (rpc: ClientConnectionRpc, id: string, enabled: boolean, signal: AbortSignal) =>
     call<boolean>(rpc, 'setAgent', { id, enabled }, signal),
+  setAgentTags: (rpc: ClientConnectionRpc, id: string, tags: string[], signal: AbortSignal) =>
+    call<boolean>(rpc, 'setAgentTags', { id, tags }, signal),
   probeAgent: (rpc: ClientConnectionRpc, id: string, signal: AbortSignal) =>
     call<boolean | OfficeAgent>(rpc, 'probeAgent', { id }, signal),
   openFile: (rpc: ClientConnectionRpc, sessionId: string, id: string, signal: AbortSignal) =>

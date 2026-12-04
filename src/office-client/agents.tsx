@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { OfficeAgent } from './contract.ts'
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { normalizeWorkTags, type OfficeAgent } from './contract.ts'
 import { capabilityLabel, formatTime, protocolLabel } from './presentation.tsx'
 import { officeRpc, OfficeRpcError, type OfficeConnection } from './rpc.ts'
 import styles from './office.css?raw'
@@ -7,8 +7,11 @@ import styles from './office.css?raw'
 const checks = { connected: '连接可用', unavailable: '连接不可用', unverified: '连接待核实' } as const
 
 type Change = { kind: 'eligibility'; agent: OfficeAgent } | { kind: 'probe'; agent: OfficeAgent }
+  | { kind: 'tags'; agent: OfficeAgent; tags: string[] }
 
-function AgentRow({ agent, disabled, change }: { agent: OfficeAgent; disabled: boolean; change: (action: Change) => void }) {
+function AgentRow({ agent, disabled, change }: { agent: OfficeAgent; disabled: boolean; change: (action: Change) => Promise<true | undefined> }) {
+  const tagsInput = useId()
+  const [tagDraft, setTagDraft] = useState<string>()
   const protocol = agent.check?.protocol ?? agent.protocol
   const eligible = agent.enabled ? '移除' : '添加'
   return <li className="aiws-office-agent">
@@ -16,17 +19,35 @@ function AgentRow({ agent, disabled, change }: { agent: OfficeAgent; disabled: b
       <h3>{agent.name}</h3>
       <p>{agent.enabled ? '已启用派工' : '未启用派工'} · {agent.available ? '已发现本地入口' : '当前未发现本地入口'}</p>
       {agent.capabilities.length > 0 && <p>适用工作 {agent.capabilities.map(capabilityLabel).join('、')}</p>}
+      <p>工作标签 {agent.workTags?.length ? agent.workTags.join('、') : '未设置'}</p>
       {protocol ? <p>使用协议 {protocolLabel(protocol)}</p>
         : agent.preferredProtocol && <p>优先协议 {protocolLabel(agent.preferredProtocol)}</p>}
       <p>{agent.check ? <>{checks[agent.check.state]} · <time dateTime={agent.check.at}>{formatTime(agent.check.at)}</time>
         {agent.check.version && ` · ${agent.check.version}`}</> : '尚无连接检查'}</p>
       {agent.check?.message && <p>{agent.check.message}</p>}
+      {tagDraft !== undefined && <form className="aiws-office-agent-tags" onSubmit={async event => {
+        event.preventDefault()
+        const tags = normalizeWorkTags(tagDraft.split('\n'))
+        if (await change({ kind: 'tags', agent, tags })) setTagDraft(undefined)
+      }}>
+        <label htmlFor={tagsInput}>工作标签（每行一个）</label>
+        <textarea id={tagsInput} rows={3} disabled={disabled} value={tagDraft}
+          onChange={event => setTagDraft(event.currentTarget.value)} />
+        <div className="aiws-office-actions">
+          <button className="aiws-office-button" type="button" disabled={disabled}
+            onClick={() => setTagDraft(undefined)}>取消</button>
+          <button className="aiws-office-button" type="submit" disabled={disabled}
+            aria-label={`保存 ${agent.name} 的工作标签`}>保存标签</button>
+        </div>
+      </form>}
     </div>
     <div className="aiws-office-actions">
+      <button className="aiws-office-button" type="button" disabled={disabled || tagDraft !== undefined}
+        aria-label={`编辑 ${agent.name} 的工作标签`} onClick={() => setTagDraft(agent.workTags?.join('\n') ?? '')}>编辑标签</button>
       <button className="aiws-office-button" type="button" disabled={disabled || (!agent.enabled && !agent.available)}
-        aria-label={`${eligible} ${agent.name}`} onClick={() => change({ kind: 'eligibility', agent })}>{eligible}</button>
+        aria-label={`${eligible} ${agent.name}`} onClick={() => { void change({ kind: 'eligibility', agent }) }}>{eligible}</button>
       <button className="aiws-office-button" type="button" disabled={disabled}
-        aria-label={`检查 ${agent.name} 的连接`} onClick={() => change({ kind: 'probe', agent })}>检查连接</button>
+        aria-label={`检查 ${agent.name} 的连接`} onClick={() => { void change({ kind: 'probe', agent }) }}>检查连接</button>
     </div>
   </li>
 }
@@ -42,7 +63,7 @@ export function LocalAgents({ connection, onStartWork }: { connection: OfficeCon
   const [notice, setNotice] = useState<string>()
   const operation = useRef<AbortController>()
 
-  const load = useCallback(async (change?: Change) => {
+  const load = useCallback(async (change?: Change): Promise<true | undefined> => {
     if (operation.current || !local || offline) return
     const request = new AbortController()
     operation.current = request
@@ -55,6 +76,9 @@ export function LocalAgents({ connection, onStartWork }: { connection: OfficeCon
       if (change?.kind === 'eligibility') {
         acknowledged = await officeRpc.setAgent(connection.rpc, change.agent.id, !change.agent.enabled, signal)
       }
+      if (change?.kind === 'tags') {
+        acknowledged = await officeRpc.setAgentTags(connection.rpc, change.agent.id, change.tags, signal)
+      }
       if (change?.kind === 'probe') await officeRpc.probeAgent(connection.rpc, change.agent.id, signal)
       signal.throwIfAborted()
       const next = await officeRpc.listAgents(connection.rpc, signal)
@@ -66,11 +90,18 @@ export function LocalAgents({ connection, onStartWork }: { connection: OfficeCon
           const desired = !change.agent.enabled
           if (Boolean(saved?.enabled) !== desired) throw new Error('派工资格尚未确认，刷新列表后可再试。')
           setNotice(`${desired ? '已添加' : '已移除'} ${change.agent.name}。`)
+        } else if (change.kind === 'tags') {
+          const current = saved?.workTags ?? []
+          if (current.length !== change.tags.length || current.some((tag, index) => tag !== change.tags[index])) {
+            throw new Error('工作标签尚未确认，刷新列表后可再试。')
+          }
+          setNotice(`已保存 ${change.agent.name} 的工作标签。`)
         } else {
           if (!saved?.check) throw new Error('连接检查结果暂时无法读取。')
           setNotice(`${saved.name} · ${checks[saved.check.state]}`)
         }
       }
+      return true
     } catch (failure) {
       if (request.signal.aborted) return
       const denied = failure instanceof OfficeRpcError && /denied|forbidden|owner-required/u.test(failure.code)
@@ -111,7 +142,7 @@ export function LocalAgents({ connection, onStartWork }: { connection: OfficeCon
       {error && <p className="aiws-office-notice" role="alert">{error}</p>}
       {notice && <p className="aiws-office-notice" role="status">{notice}</p>}
       {agents?.length ? <ul className="aiws-office-agent-list">{agents.map(agent =>
-        <AgentRow key={agent.id} agent={agent} disabled={busy || offline} change={action => { void load(action) }} />,
+        <AgentRow key={agent.id} agent={agent} disabled={busy || offline} change={load} />,
       )}</ul> : agents && <p className="aiws-office-muted">Agent Bridge 暂未返回可接入的代理。</p>}
     </>}
   </section>

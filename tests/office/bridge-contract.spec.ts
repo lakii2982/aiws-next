@@ -6,6 +6,7 @@ import { OfficeBridge, type SettingState } from '../../src/office/bridge.ts'
 import { OfficeEngine, currentWorkVersions, type Dispatch, type OfficeTask, type StepSpec } from '../../src/office/engine.ts'
 import { OfficeFiles } from '../../src/office/files.ts'
 import { OfficeHost } from '../../src/office/host.ts'
+import { OfficeLedger } from '../../src/office/ledger.ts'
 
 const executor = { kind: 'bridge', agentId: 'fixture', provider: 'local-fixture', model: 'fixture-model', reasoningEffort: 'high' } as const
 const choice = { provider: executor.provider, model: executor.model, reasoning_effort: executor.reasoningEffort }
@@ -113,8 +114,39 @@ async function createFixture(root: string, mode: string) {
       }
     }
   `)
-  return { create, bridge: create(), dispatch, files, work: await files.prepare(dispatch), observed, status }
+  return { create, bridge: create(), dispatch, files, server, work: await files.prepare(dispatch), observed, status }
 }
+
+it('preserves old agent settings and independently saves, reads back, and clears freeform work tags', async () => {
+  await withBridge('verified-files', async ({ files, server }) => {
+    const check = { state: 'connected', at: '2026-12-01T23:00:00Z', protocol: '官方 CLI' } as const
+    const oldState = { enabled: ['fixture', 'uninstalled'], checks: { fixture: check } }
+    await writeFile(join(files.root, 'agents.json'), JSON.stringify(oldState))
+    const ledger = new OfficeLedger(files.root)
+    const create = () => new OfficeBridge(files, { read: () => ledger.settings(), update: change => ledger.editSettings(change) }, server)
+    const bridge = create()
+    expect((await bridge.list()).find(agent => agent.id === 'fixture')?.workTags).toBeUndefined()
+
+    await Promise.all([
+      bridge.setAgentTags('fixture', [' 表格复核 ', '英文、中文改写', '', '表格复核']),
+      create().setAgentTags('uninstalled', ['表格复核']),
+      bridge.set('uninstalled', false),
+    ])
+    expect(await ledger.settings()).toEqual({
+      enabled: ['fixture'], checks: oldState.checks,
+      workTags: { fixture: ['表格复核', '英文、中文改写'], uninstalled: ['表格复核'] },
+    })
+    expect(await create().list()).toMatchObject([
+      { id: 'fixture', enabled: true, available: true, check, workTags: ['表格复核', '英文、中文改写'] },
+      { id: 'uninstalled', enabled: false, available: false, workTags: ['表格复核'] },
+    ])
+
+    await bridge.setAgentTags('uninstalled', [])
+    await bridge.setAgentTags('fixture', [' '])
+    expect(await create().list()).toMatchObject([{ id: 'fixture', enabled: true, available: true, check }])
+    expect(await ledger.settings()).toEqual({ enabled: ['fixture'], checks: oldState.checks })
+  })
+})
 
 it.each(['legacy', 'falls-back', 'changed-capability', 'absent-agent'])('does not submit work to a mock adapter without a fresh fail-closed declaration (%s)', async mode => {
   await withBridge(mode, async ({ bridge, dispatch, work, observed }) => {

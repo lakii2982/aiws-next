@@ -207,8 +207,21 @@
 .aiws-office-settings-controls { align-items: center; margin-block: 16px 8px; }
 .aiws-office-agent-list { list-style: none; padding: 0; }
 .aiws-office-agent { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 12px 0; border-block-end: 1px solid var(--office-line); }
+.aiws-office-agent > div { min-width: 0; }
 .aiws-office-agent p { color: var(--office-muted); }
 .aiws-office-agent h3 + p { margin-block-start: 4px; }
+.aiws-office-agent-tags { display: grid; gap: 6px; margin-block-start: 8px; }
+.aiws-office-agent-tags textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  border: 1px solid var(--office-line);
+  border-radius: 7px;
+  background: var(--office-fill);
+  color: inherit;
+  font: inherit;
+  padding: 6px 8px;
+}
 .aiws-office-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .aiws-office-plan-card {
   margin: 10px 0 4px;

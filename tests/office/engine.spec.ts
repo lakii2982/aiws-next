@@ -50,7 +50,7 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-function fixture() {
+function fixture(withRouting = false) {
   const tasks = new Map<string, OfficeTask>()
   const files = new Map<string, string>()
   const store: OfficeStore = {
@@ -68,8 +68,9 @@ function fixture() {
     return run ? { state: 'running', actual: run } : { state: 'unknown' }
   })
   const available = vi.fn<OfficeExecutor['available']>(async () => ({ available: true }))
+  const routeCandidates = vi.fn<NonNullable<OfficeExecutor['routeCandidates']>>(async () => [])
   const cancel = vi.fn<NonNullable<OfficeExecutor['cancel']>>(async (_dispatch, run) => ({ state: 'cancelled', actual: run }))
-  const executor = { available, start, inspect, cancel }
+  const executor = { available, start, inspect, cancel, ...(withRouting ? { routeCandidates } : {}) }
   const artifacts: OfficeArtifacts = {
     outputLocation: (id) => `/${id.attemptId}`,
     async register(dispatch, output) {
@@ -103,7 +104,7 @@ function fixture() {
   const save = async (plan: PlanInput) => engine.savePlan(taskId, (await engine.get(taskId)).revision, plan)
   const control = async (command: 'pause' | 'continue' | 'stop') =>
     engine.control(taskId, (await engine.get(taskId)).revision, command)
-  return { engine, newEngine, create, save, control, start, available, inspect, cancel, files, originalRuns, published, presenter }
+  return { engine, newEngine, create, save, control, start, available, routeCandidates, inspect, cancel, files, originalRuns, published, presenter }
 }
 
 function instance(task: OfficeTask, logicalId: string) {
@@ -133,6 +134,214 @@ it('freezes the first eligible approved route and submits that route only', asyn
   const blocked = instance(await fixed.engine.dispatch(taskId), 'report')
   expect(blocked.attempts).toHaveLength(0)
   expect(blocked.blocker).toBe('指定入口不可用')
+})
+
+describe('executor routing', () => {
+  const native = { kind: 'dsh', provider: 'local', model: 'fixture-sol', reasoningEffort: 'low' } as const
+  const bridge = (agentId: string, model = 'fixture-cli') => ({
+    kind: 'bridge' as const, agentId, provider: 'cli', model, reasoningEffort: 'high',
+  })
+
+  it.each(['dsh', 'native'])('recognizes %s without substituting its other DSH entry', async (requestedAgentId) => {
+    const f = fixture(true)
+    const external = bridge('dsh')
+    const named = requestedAgentId === 'native' ? native : external
+    const other = requestedAgentId === 'native' ? external : native
+    f.available.mockImplementation(async dispatch => dispatch.step.executor.kind === named.kind
+      ? { available: false, reason: '指定入口离线' } : { available: true })
+    await f.create()
+    await f.save({ reason: '真人点名', steps: [spec('report', {
+      executor: other, alternateExecutors: [named], routing: { requestedAgentId, workTags: ['报告'] },
+    })] })
+
+    const blocked = instance(await f.engine.dispatch(taskId), 'report')
+    expect(blocked.attempts).toHaveLength(0)
+    expect(blocked.blocker).toContain(`指定执行器 ${requestedAgentId}`)
+    expect(blocked.blocker).toContain('指定入口离线')
+    expect(f.available.mock.calls.map(([dispatch]) => dispatch.step.executor)).toEqual([named])
+    expect(f.routeCandidates).not.toHaveBeenCalled()
+    expect(f.start).not.toHaveBeenCalled()
+
+    f.available.mockResolvedValue({ available: true })
+    const resumed = instance(await f.newEngine().dispatch(taskId), 'report')
+    expect(resumed.attempts[0]?.dispatch).toMatchObject({
+      step: { executor: named }, selectionReason: `真人点名：${requestedAgentId}`,
+    })
+  })
+
+  it('uses a named catalog route with no matching tags and leaves other steps free to use their plans', async () => {
+    const f = fixture(true)
+    const executor = bridge('codex')
+    f.routeCandidates.mockResolvedValue([{ executor, workTags: [] }])
+    await f.create()
+    await f.save({ reason: '只指定第一项', steps: [spec('report', {
+      executor: native, alternateExecutors: [bridge('planned')], routing: { requestedAgentId: 'codex' }, outputs: [producerOutput],
+    }), spec('summary', { executor: native })] })
+
+    const dispatched = await f.engine.dispatch(taskId)
+    expect(instance(dispatched, 'report').attempts[0]?.dispatch).toMatchObject({
+      step: { executor }, selectionReason: '真人点名：codex',
+    })
+    expect(instance(dispatched, 'summary').attempts[0]?.dispatch).toMatchObject({
+      step: { executor: native }, selectionReason: '符合步骤能力与执行条件',
+    })
+    expect(f.routeCandidates).toHaveBeenCalledOnce()
+  })
+
+  it('blocks a named external route when the plan qualifies only native execution', async () => {
+    const f = fixture(true)
+    f.routeCandidates.mockResolvedValue([{ executor: bridge('codex'), workTags: ['报告'] }])
+    await f.create()
+    await f.save({ reason: '保留原生工具权限', steps: [spec('report', {
+      executor: native, routing: { requestedAgentId: 'codex', workTags: ['报告'] },
+    })] })
+    const step = instance(await f.engine.dispatch(taskId), 'report')
+    expect(step.blocker).toContain('指定执行器 codex 无法派工')
+    expect(step.attempts).toEqual([])
+    expect(f.routeCandidates).not.toHaveBeenCalled()
+    expect(f.start).not.toHaveBeenCalled()
+  })
+
+  it('matches normalized tags, preserves planned model choices and deterministically skips unqualified routes', async () => {
+    const f = fixture(true)
+    const unavailable = bridge('unavailable')
+    const otherModel = bridge('unavailable', 'different-model')
+    const alpha = bridge('alpha')
+    const beta = bridge('beta')
+    f.routeCandidates.mockResolvedValue([
+      { executor: beta, workTags: [' PDF '] }, { executor: otherModel, workTags: ['PDF', '表格'] },
+      { executor: alpha, workTags: ['ｐｄｆ'] },
+      { executor: bridge('untagged'), workTags: [] }, { executor: bridge('astra', 'fixture-astra'), workTags: ['PDF', '表格'] },
+    ])
+    f.available.mockImplementation(async dispatch => dispatch.step.executor.agentId === unavailable.agentId
+      && dispatch.step.executor.model === unavailable.model
+      ? { available: false, reason: '未提供 PDF 实样能力' } : { available: true })
+    await f.create()
+    await f.save({ reason: '原表核对', steps: [spec('report', {
+      executor: native, alternateExecutors: [unavailable], routing: { workTags: ['ＰＤＦ ', '表格', 'pdf'] },
+      fileCapabilities: ['pdf-text'], outputs: [producerOutput],
+    })] })
+
+    const step = instance(await f.engine.dispatch(taskId), 'report')
+    expect(step.spec.executor).toEqual(native)
+    expect(step.attempts[0]?.dispatch).toMatchObject({
+      step: { executor: alpha, fileCapabilities: ['pdf-text'] },
+      selectionReason: '匹配任务标签：pdf', routeReason: '未提供 PDF 实样能力',
+    })
+    expect(f.available.mock.calls.map(([dispatch]) => dispatch.step.executor)).toEqual([unavailable, alpha, alpha])
+    expect(f.start).toHaveBeenCalledOnce()
+    expect(f.routeCandidates).toHaveBeenCalledOnce()
+  })
+
+  it('falls back to the planned route when no tagged entry passes execution checks', async () => {
+    const f = fixture(true)
+    const tagged = bridge('needs-proof')
+    f.routeCandidates.mockResolvedValue([{ executor: tagged, workTags: ['PDF'] }])
+    f.available.mockImplementation(async dispatch => dispatch.step.executor.kind === 'bridge'
+      ? { available: false, reason: '缺少 PDF 能力凭证' } : { available: true })
+    await f.create()
+    await f.save({ reason: '处理 PDF', steps: [spec('report', {
+      executor: native, alternateExecutors: [bridge('planned')], routing: { workTags: ['pdf'] },
+    })] })
+
+    const step = instance(await f.engine.dispatch(taskId), 'report')
+    expect(step.attempts[0]?.dispatch).toMatchObject({
+      step: { executor: native }, selectionReason: '符合步骤能力与执行条件', routeReason: '缺少 PDF 能力凭证',
+    })
+  })
+
+  it.each([
+    {}, { inputScope: 'fixed' }, { native: { kind: 'fast-text-write' }, alternateExecutors: [bridge('planned')] },
+    { trustedReviewRequirements: '核对实际证据', alternateExecutors: [bridge('planned')] },
+  ] satisfies Partial<StepSpec>[])('keeps a protected route in place with %j', async (protectedStep) => {
+    const f = fixture(true)
+    f.routeCandidates.mockResolvedValue([{ executor: bridge('tagged'), workTags: ['报告'] }])
+    await f.create()
+    await f.save({ reason: '保留约束', steps: [spec('report', {
+      ...protectedStep, executor: native, routing: { workTags: ['报告'] },
+    })] })
+    const step = instance(await f.engine.dispatch(taskId), 'report')
+    expect(step.attempts[0]?.dispatch.step.executor).toEqual(native)
+    expect(f.routeCandidates).not.toHaveBeenCalled()
+  })
+
+  it('keeps a plain review and implicitly fixed native inputs off discovery', async () => {
+    const f = fixture(true)
+    const output = { stepId: 'report', key: 'table' }
+    const routing = { workTags: ['报告'] }
+    const alternateExecutors = [bridge('planned')]
+    f.routeCandidates.mockResolvedValue([{ executor: bridge('tagged'), workTags: ['报告'] }])
+    await f.create()
+    await f.save({ reason: '分别核实引用与复核入口', steps: [
+      spec('report', { outputs: [producerOutput], executor: native }),
+      spec('review', { review: [output], dependencies: ['report'], routing, executor: native, alternateExecutors }),
+      spec('summary', { inputs: [output], dependencies: ['report'], routing, executor: native, alternateExecutors }),
+    ], delivery: { mode: 'formal', outputs: [output] } })
+    await f.engine.dispatch(taskId)
+    const result = await f.engine.dispatch(taskId)
+    expect(instance(result, 'review').attempts[0]?.dispatch.step.executor).toEqual(native)
+    expect(instance(result, 'summary').attempts[0]?.dispatch.step.executor).toEqual(native)
+    expect(f.routeCandidates).not.toHaveBeenCalled()
+  })
+
+  it('reuses a completed catalog-routed output without redoing it after settings change', async () => {
+    const f = fixture(true)
+    const step = spec('report', {
+      executor: native, alternateExecutors: [bridge('planned')], routing: { workTags: ['报告'] }, outputs: [producerOutput],
+    })
+    f.routeCandidates.mockResolvedValue([{ executor: bridge('tagged'), workTags: ['报告'] }])
+    await f.create()
+    await f.save({ reason: '原工作范围', steps: [step] })
+    const first = instance(await f.engine.dispatch(taskId), 'report')
+    f.routeCandidates.mockResolvedValue([])
+    await f.save({ reason: '暂改工作范围', steps: [spec('other')] })
+    await f.save({ reason: '回到原工作范围', steps: [step] })
+    const reused = instance(await f.newEngine().dispatch(taskId), 'report')
+    expect(reused.id).toBe(first.id)
+    expect(reused.attempts).toEqual(first.attempts)
+    expect(f.start).toHaveBeenCalledOnce()
+  })
+
+  it('requires a verified new ID to reassign a named step and pins the replacement config', async () => {
+    const f = fixture(true)
+    const first = bridge('codex')
+    f.routeCandidates.mockResolvedValue([{ executor: bridge('tagged'), workTags: ['报告'] }])
+    await f.create()
+    const current = await f.save({ reason: '原点名', steps: [spec('report', {
+      executor: first, routing: { requestedAgentId: 'codex', workTags: ['报告'] },
+    })] })
+    const change = { stepId: instance(current, 'report').id, executor: native, reason: '改派' }
+
+    await expect(f.engine.reassignStep(taskId, current.revision, change)).rejects.toThrow('真人点名 codex')
+    await f.engine.reassignStep(taskId, current.revision, { ...change, requestedAgentId: 'native' })
+    const replaced = instance(await f.engine.dispatch(taskId), 'report')
+    expect(replaced.spec.routing).toEqual({ requestedAgentId: 'native' })
+    expect(replaced.attempts[0]?.dispatch).toMatchObject({ step: { executor: native }, selectionReason: '真人点名：native' })
+    expect(f.routeCandidates).not.toHaveBeenCalled()
+  })
+
+  it('releases a named constraint only with distinct authorization and keeps the explicit replacement', async () => {
+    const f = fixture(true)
+    const first = bridge('codex')
+    f.routeCandidates.mockResolvedValue([{ executor: bridge('tagged'), workTags: ['报告'] }])
+    await f.create()
+    const current = await f.save({ reason: '原点名', steps: [spec('report', {
+      executor: first, routing: { requestedAgentId: 'codex', workTags: ['报告'] },
+    })] })
+    const change = { stepId: instance(current, 'report').id, executor: native, reason: '真人授权改派' }
+
+    expect(() => f.engine.reassignStep(taskId, current.revision, {
+      ...change, releaseRequestedAgent: true, requestedAgentId: 'native',
+    })).toThrow('点名新的执行器与解除点名需要分别处理')
+    await f.engine.reassignStep(taskId, current.revision, { ...change, releaseRequestedAgent: true })
+
+    const result = await f.engine.dispatch(taskId)
+    const released = instance(result, 'report')
+    expect(released.spec.routing).toBeUndefined()
+    expect(released.attempts[0]?.dispatch).toMatchObject({ step: { executor: native }, selectionReason: '符合步骤能力与执行条件' })
+    expect(result.steps.find(step => step.id === change.stepId)?.spec.routing?.requestedAgentId).toBe('codex')
+    expect(f.routeCandidates).not.toHaveBeenCalled()
+  })
 })
 
 describe('formal coverage and fixed source references', () => {

@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import type { ConnectionHandle, ConnectionState, ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LocalAgents } from '../../src/office-client/agents.tsx'
-import type { FlowStep, FlowWorkVersion, OfficeAgent, TaskSnapshot } from '../../src/office-client/contract.ts'
+import type { FlowAttempt, FlowStep, FlowWorkVersion, OfficeAgent, TaskSnapshot } from '../../src/office-client/contract.ts'
 import { OfficePlanCard } from '../../src/office-client/plan-card.tsx'
 import type { OfficeConnection } from '../../src/office-client/rpc.ts'
 import { TaskFlow } from '../../src/office-client/task-flow.tsx'
@@ -198,6 +198,75 @@ describe('desktop task graph', () => {
     expect(detail.querySelector('time[datetime="2026-01-01T01:00:30Z"]')).toBeTruthy()
   })
 
+  it('separates the selected route and acceptance from execution while a Bridge run is unconfirmed', async () => {
+    const requested: FlowAttempt['requested'] = { adapter: 'bridge', agentId: 'kimi', modelProvider: 'moonshot',
+      model: 'planned-model', reasoningEffort: 'high' }
+    const accepted: FlowAttempt = { id: 'attempt-kimi', state: 'accepted', runId: 't_kimi', agent: 'kimi', files: [],
+      selectionReason: '真人点名：kimi', requested, actualConfig: { adapter: 'bridge', agentId: 'kimi' } }
+    const view = (revision: number, state: string, attempt: FlowAttempt) => {
+      const office = snapshot('north', '北楼', [{ ...step('draft', '写初稿'), requestedAgentId: 'kimi', state, attempts: [attempt] }], revision)
+      if (office.state !== 'bound') throw new Error('invalid fixture')
+      office.task.phase = 'active'
+      return result(office)
+    }
+    const call = vi.fn<ConnectionHandle['rpc']['call']>()
+      .mockResolvedValueOnce(view(1, 'accepted', accepted))
+      .mockResolvedValueOnce(view(2, 'blocked', { ...accepted, state: 'unknown', reason: '原运行身份尚未对账' }))
+    await act(async () => { root.render(<TaskFlow connection={desktop(call).connection} sessionId="north" />) })
+    await click('写初稿')
+    const card = () => element.querySelector('.aiws-office-node')?.textContent
+    const detail = () => element.querySelector('aside[aria-label="写初稿详情"]')?.textContent
+    expect(card()).toContain('受理入口 kimi')
+    expect(card()).not.toContain('实际代理 kimi')
+    expect(detail()).toContain('选派依据 真人点名：kimi')
+    expect(detail()).toContain('请求配置 本地代理 · kimi · moonshot/planned-model · 推理强度 high')
+    expect(detail()).toContain('入口编号 t_kimi')
+    expect(detail()).toContain('实际配置待核实')
+    expect(detail()).not.toContain('实际配置 本地代理')
+    await click('刷新')
+    expect(card()).toContain('受理入口 kimi')
+    expect(card()).not.toContain('实际代理 kimi')
+    expect(detail()).toContain('原运行身份尚未对账')
+    expect(detail()).not.toContain('实际代理 kimi')
+  })
+
+  it('keeps a prior actual agent in the history while the retry awaits its own execution', async () => {
+    const previous: FlowAttempt = { id: 'first-attempt', state: 'failed', runId: 't_first', agent: 'kimi',
+      startedAt: '2026-12-03T07:00:00Z', files: [] }
+    const claimed: FlowAttempt = { id: 'second-attempt', state: 'claimed', files: [], selectionReason: '匹配任务标签：写作',
+      requested: { adapter: 'bridge', agentId: 'codex' } }
+    const running: FlowAttempt = { ...claimed, state: 'running', runId: 't_second', agent: 'codex',
+      actualConfig: { adapter: 'bridge', agentId: 'codex', modelProvider: 'openai', model: 'observed-model',
+        reasoningEffort: 'medium', evidence: 'config-receipt' } }
+    const view = (revision: number, state: string, attempts: FlowAttempt[]) => {
+      const office = snapshot('north', '北楼', [{ ...step('retry', '重试写稿'), state, attempts }], revision)
+      if (office.state !== 'bound') throw new Error('invalid fixture')
+      office.task.phase = 'active'
+      return result(office)
+    }
+    const call = vi.fn<ConnectionHandle['rpc']['call']>()
+      .mockResolvedValueOnce(view(1, 'ready', [previous]))
+      .mockResolvedValueOnce(view(2, 'claimed', [previous, claimed]))
+      .mockResolvedValueOnce(view(3, 'running', [previous, running]))
+    await act(async () => { root.render(<TaskFlow connection={desktop(call).connection} sessionId="north" />) })
+    await click('重试写稿')
+    const card = () => element.querySelector('.aiws-office-node')?.textContent
+    const detail = () => element.querySelector('aside[aria-label="重试写稿详情"]')?.textContent
+    expect(card()).not.toContain('kimi')
+    expect(detail()).toContain('运行编号 t_first')
+    expect(detail()).toContain('实际代理 kimi')
+    await click('刷新')
+    expect(card()).not.toContain('kimi')
+    expect(card()).not.toContain('实际代理 codex')
+    expect(detail()).toContain('选派依据 匹配任务标签：写作')
+    await click('刷新')
+    expect(card()).toContain('实际代理 codex')
+    expect(card()).not.toContain('kimi')
+    expect(detail()).toContain('实际代理 kimi')
+    expect(detail()).toContain('运行编号 t_second')
+    expect(detail()).toContain('实际配置 本地代理 · codex · openai/observed-model · 推理强度 medium')
+  })
+
   it('keeps a clicked version pinned across refresh and opens a newer same-name file only when selected', async () => {
     const version = (id: string, row: string): FlowWorkVersion => ({ id: `work-${id}`,
       file: { id: `file-${id}`, name: '缺价.xlsx', version: `file-${id}`, path: `/isolated/${id}/缺价.xlsx` },
@@ -386,6 +455,15 @@ describe('desktop task graph', () => {
 })
 
 describe('local agents settings', () => {
+  async function editTags(value: string) {
+    const input = element.querySelector('textarea')!
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+    await act(async () => {
+      setter!.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+
   it('reads eligibility, checks each chosen connection, and uses server readback to add and remove agents', async () => {
     const agents: OfficeAgent[] = [
       { id: 'acp-agent', name: 'ACP 代理', enabled: false, available: true, preferredProtocol: 'acp', capabilities: ['review'] },
@@ -422,5 +500,64 @@ describe('local agents settings', () => {
       ['aiwsOffice/setAgent', { args: { id: 'acp-agent', enabled: false } }],
       ['aiwsOffice/listAgents', { args: {} }],
     ])
+  })
+
+  it('saves and clears work tags after reading them back while preserving an unconfirmed edit', async () => {
+    let agent: OfficeAgent = { id: 'acp-agent', name: 'ACP 代理', enabled: false, available: false, capabilities: [], workTags: ['策划'] }
+    let accept = false
+    const call = vi.fn<ConnectionHandle['rpc']['call']>(async (_channel, method, payload) => {
+      if (method === 'aiwsOffice/listAgents') return result([structuredClone(agent)])
+      const { args } = payload as { args: { id: string; tags: string[] } }
+      if (accept) agent = { ...agent, workTags: args.tags.length ? args.tags : undefined }
+      return result(true)
+    })
+    await act(async () => { root.render(<LocalAgents connection={desktop(call).connection} onStartWork={() => {}} />) })
+    expect(element.textContent).toContain('工作标签 策划')
+    await click('编辑 ACP 代理 的工作标签')
+    expect(element.querySelector('textarea')?.value).toBe('策划')
+    const draft = '  表格复核  \n英文、中文改写\n\n表格复核'
+    await editTags(draft)
+    await click('保存 ACP 代理 的工作标签')
+    expect(element.querySelector('[role="alert"]')?.textContent).toContain('工作标签尚未确认')
+    expect(element.querySelector('textarea')?.value).toBe(draft)
+    expect(element.textContent).toContain('工作标签 策划')
+
+    accept = true
+    await click('保存 ACP 代理 的工作标签')
+    expect(element.querySelector('textarea')).toBeNull()
+    expect(element.textContent).toContain('工作标签 表格复核、英文、中文改写')
+    expect(element.textContent).toContain('已保存 ACP 代理 的工作标签。')
+    await click('编辑 ACP 代理 的工作标签')
+    await editTags('')
+    await click('保存 ACP 代理 的工作标签')
+    expect(element.textContent).toContain('工作标签 未设置')
+    expect(call.mock.calls.filter(([, method]) => method === 'aiwsOffice/setAgentTags').map(([, , payload]) => payload)).toEqual([
+      { args: { id: 'acp-agent', tags: ['表格复核', '英文、中文改写'] } },
+      { args: { id: 'acp-agent', tags: ['表格复核', '英文、中文改写'] } },
+      { args: { id: 'acp-agent', tags: [] } },
+    ])
+  })
+
+  it('ignores a late tag readback from an interrupted desktop connection', async () => {
+    const agent: OfficeAgent = { id: 'acp-agent', name: 'ACP 代理', enabled: true, available: true, capabilities: [], workTags: ['策划'] }
+    const lateReadback = deferred<ConnectionRpcResult<unknown>>()
+    const call = vi.fn<ConnectionHandle['rpc']['call']>()
+      .mockResolvedValueOnce(result([agent]))
+      .mockResolvedValueOnce(result(true))
+      .mockReturnValueOnce(lateReadback.promise)
+      .mockResolvedValueOnce(result([{ ...agent, workTags: ['复核'] }]))
+    const { connection, setState } = desktop(call)
+    await act(async () => { root.render(<LocalAgents connection={connection} onStartWork={() => {}} />) })
+    await click('编辑 ACP 代理 的工作标签')
+    const draft = 'LongTag'.repeat(40)
+    await editTags(draft)
+    await click('保存 ACP 代理 的工作标签')
+    expect(call).toHaveBeenNthCalledWith(2, '/api', 'aiwsOffice/setAgentTags', { args: { id: agent.id, tags: [draft] } }, expect.anything())
+    await act(async () => { setState('disconnected') })
+    await act(async () => { setState('connected') })
+    await act(async () => { lateReadback.settle(result([{ ...agent, workTags: [draft] }])) })
+    expect(element.textContent).toContain('工作标签 复核')
+    expect(element.textContent).not.toContain('已保存 ACP 代理 的工作标签。')
+    expect(element.querySelector('textarea')?.value).toBe(draft)
   })
 })

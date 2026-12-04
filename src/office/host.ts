@@ -11,6 +11,7 @@ import { basename, dirname, extname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { z } from 'zod'
 import type { FlowFile, FlowMaterial, FlowTask, FlowWorkVersion, TaskSnapshot } from '../office-client/contract.ts'
+import { confirmsAgentRequest, directAgentRequest, requestedAgents } from './agent-request.ts'
 import { baseViewSource, OfficeBaseViews } from './base-view.ts'
 import { OfficeBridge } from './bridge.ts'
 import { CoreError, CoreOffice, type CoreTask } from './core.ts'
@@ -39,6 +40,10 @@ const executor = z.object({
 }).strict()
 const step = z.object({
   id: key, title: short, instructions: instruction,
+  routing: z.object({
+    requestedAgentId: key.optional(), workTags: z.array(z.string().trim().min(1)).optional(),
+    requestQuote: short.optional().describe('真人点名这一步的原话'),
+  }).strict().optional(),
   executor, alternateExecutors: z.array(executor).optional(),
   bridgeTimeoutSeconds: z.number().int().positive().max(Math.floor(2_147_483_647 / 1000)).optional(),
   dependencies: z.array(key), orderOnlyDependencies: z.array(key).optional(), materials: z.array(key),
@@ -268,7 +273,9 @@ function planSummary(task: OfficeTask): string | undefined {
   const lines = [
     `计划 ${task.plan.revision} · ${task.plan.reason}`,
     ...current.map(step => {
-      const executor = step.spec.executor.kind === 'dsh' ? 'DSH 子代理' : step.spec.executor.agentId ?? '本地代理'
+      const named = step.spec.routing?.requestedAgentId
+      const executor = named ? `本次点名 ${named === 'native' ? 'DSH 子代理' : named}`
+        : step.spec.executor.kind === 'dsh' ? 'DSH 子代理' : step.spec.executor.agentId ?? '本地代理'
       const dependencies = step.spec.dependencies.length ? `，前置 ${step.spec.dependencies.join('、')}` : ''
       const checkpoints = step.spec.checkpointInputs?.map(ref => `${ref.stepId}/${ref.key}`).join('、')
       const produced = step.spec.outputs.length ? `，产出 ${step.spec.outputs.map(output => output.filename ?? output.key).join('、')}` : ''
@@ -303,6 +310,7 @@ export function projectTask(task: OfficeTask, title?: string): FlowTask {
       const checkpointDependencies = step.spec.checkpointInputs?.map(ref => resolveDependency(ref.stepId))
       return {
         id: step.id, title: step.spec.title, role: step.spec.review?.length ? '复核' : '执行', state: stepStatus(task, step),
+        requestedAgentId: step.spec.routing?.requestedAgentId,
         plannedAgent: step.spec.executor.kind === 'dsh' ? 'DSH 子代理' : step.spec.executor.agentId ?? '本地代理',
         requested: requestedConfiguration(step.spec.executor),
         dependencies, checkpointDependencies, historical, supersededBy: step.replacedBy,
@@ -318,6 +326,7 @@ export function projectTask(task: OfficeTask, title?: string): FlowTask {
           claimedAt: attempt.claimedAt, submittedAt: attempt.submittedAt, observedAt: attempt.observedAt,
           sourceReadIssues: attempt.sourceReadIssues,
           acceptedAt: attempt.acceptedAt ?? attempt.actual?.acceptedAt,
+          selectionReason: attempt.dispatch.selectionReason,
           requested: requestedConfiguration(attempt.dispatch.step.executor), routeReason: attempt.dispatch.routeReason,
           actualConfig: attempt.actual && {
             adapter: attempt.actual.provider, agentId: attempt.actual.agentId, modelProvider: attempt.actual.modelProvider,
@@ -389,6 +398,10 @@ export class OfficeHost {
     const host = new OfficeHost(ctx, core, files, ledger, store, bridge, new NativeOffice(ctx, files))
     host.engine = new OfficeEngine(core, {
       available: dispatch => host.availability(dispatch),
+      routeCandidates: async () => (await bridge.list())
+        .flatMap(agent => (agent.executionConfigurations ?? []).map(config => ({
+          executor: { kind: 'bridge' as const, agentId: agent.id, ...config }, workTags: agent.workTags ?? [],
+        }))),
       start: (dispatch, accepted) => host.start(dispatch, accepted),
       inspect: (dispatch, actual) => dispatch.step.executor.kind === 'bridge'
         ? bridge.inspect(dispatch, actual, (run, input) => host.recordCheckpoint(dispatch, run, input)) : host.inspectNative(dispatch),
@@ -1157,7 +1170,7 @@ export class OfficeHost {
   }
 
   private async fastTextExecutor(requested?: StepSpec['executor']): Promise<StepSpec['executor'] | undefined> {
-    if (requested) return (await this.native.eligibility(requested)).available ? requested : undefined
+    if (requested) return requested.kind === 'dsh' && (await this.native.eligibility(requested)).available ? requested : undefined
     const configs = await this.native.configurations()
     // A short literal text job can use the only eligible model directly. With
     // several models, the controller chooses explicitly through the normal plan.
@@ -1344,7 +1357,8 @@ export class OfficeHost {
         const { latest } = await this.human(agent)
         const requestId = sha256(['aiws-office', agent.id, latest.id].join('\0'))
         if (task.phase !== 'active' || task.requestId !== requestId || task.materials.length
-          || !requestsFormalIndependentReview(task.intent) || !singleTextFileRequest(task.intent, formalText.filename) || requiresNamedExecutor(task.intent)) return opened
+          || !requestsFormalIndependentReview(task.intent) || !singleTextFileRequest(task.intent, formalText.filename) || requiresNamedExecutor(task.intent) || requestedAgents(task.intent).some(id => id !== 'native')) return opened
+        const namedNative = requestedAgents(task.intent).includes('native')
         const writeInstructions = fastTextWritePrefix + '\n' + task.intent + '\n步骤说明：' + formalText.instructions
         if (task.plan) {
           const [writer, reviewer] = task.steps
@@ -1354,6 +1368,10 @@ export class OfficeHost {
             return { jid: task.id, scheduled: true }
           }
           return opened
+        }
+        const preferences = await this.ledger.settings()
+        if (preferences.enabled.some(id => preferences.workTags?.[id]?.length)) {
+          return { ...opened, nextAction: '读取 work_agents 的工作标签，按真人意图用 work_plan 选择制作与复核入口。' }
         }
         const file = { stepId: 'write', key: 'file' }
         const executor = await this.fastTextExecutor(formalText.executor)
@@ -1365,6 +1383,7 @@ export class OfficeHost {
               id: 'write', title: '制作文本',
               instructions: writeInstructions,
               native: { kind: 'fast-text-write' },
+              ...(namedNative && confirmsAgentRequest('native', task.intent, undefined, 'work') && { routing: { requestedAgentId: 'native' } }),
               executor, dependencies: [], materials: [],
               outputs: [{ key: 'file', kind: 'file', filename: formalText.filename }],
             },
@@ -1372,6 +1391,7 @@ export class OfficeHost {
               id: 'review', title: '独立逐字复核',
               instructions: fastTextReviewPrefix + '提交实际证据以及通过或修改结论。',
               native: { kind: 'fast-text-review' },
+              ...(namedNative && confirmsAgentRequest('native', task.intent, undefined, 'review') && { routing: { requestedAgentId: 'native' } }),
               executor, dependencies: ['write'], materials: [], outputs: [], review: [file],
               trustedReviewRequirements: task.intent,
             },
@@ -1383,7 +1403,7 @@ export class OfficeHost {
       }),
       tool('work_status', '查看本会话绑定任务的材料元数据、计划、实际运行、独立复核与交付回执。', z.object({ jid: jidSchema }).strict(),
         async ({ jid }) => this.describe(await this.scoped(agent, jid))),
-      tool('work_agents', '查看 DSH 可显式使用的模型和推理强度，以及 Bridge 代理和连接状态。按需传 fileCapabilities 用真实样本核对本地文件处理。', z.object({
+      tool('work_agents', '查看 DSH 可用的模型和推理强度，以及 Bridge 代理、workTags 工作偏好、连接和配置。按需传 fileCapabilities 用真实样本核对本地文件处理。', z.object({
         fileCapabilities: z.array(z.enum(fileCapabilities)).min(1).max(fileCapabilities.length).optional(),
       }).strict(), async args => {
         const [dsh, bridge, checks] = await Promise.all([this.native.configurations(), this.bridge.list(),
@@ -1476,11 +1496,58 @@ export class OfficeHost {
         this.track(agent, jid)
         return this.describe(next)
       }),
-      tool('work_plan', '保存完整计划。active 任务自动执行就绪步骤。inputs 可列固定输入引用或使用 all-dependency-outputs，纯顺序边填 orderOnlyDependencies。正式交付用 review 绑定交付产物，用 delivery.coverage 固定必要业务覆盖及其证据。局部改图只传 edit.basePlanRevision 和 edit.steps，由宿主保留其余步骤。只改交付范围时省略 steps。', plan, async args => {
+      tool('work_plan', '保存完整计划。active 任务自动执行就绪步骤。inputs 可列固定输入引用或使用 all-dependency-outputs，纯顺序边填 orderOnlyDependencies。正式交付用 review 绑定交付产物，用 delivery.coverage 固定必要业务覆盖及其证据。局部改图只传 edit.basePlanRevision 和 edit.steps，由宿主保留其余步骤。按工作性质填写 routing.workTags；真人点名这一步时填写 routing.requestedAgentId 和 requestQuote。只改交付范围时省略 steps。', plan, async args => {
         const task = await this.scoped(agent, args.jid)
         const current = task.plan?.stepIds.map(id => task.steps.find(step => step.id === id)!.spec)
         if (args.edit && (args.steps || !current || task.plan?.revision !== args.edit.basePlanRevision)) {
           throw new Error('局部改图需要当前计划版本和 edit.steps。请回读 plan 后只填写需要新增或更改的步骤。')
+        }
+        const changedSteps = args.edit?.steps ?? args.steps
+        if (changedSteps?.length) {
+          const { latest, log } = await this.human(agent)
+          const currentMessage = log.pending && log.pending.requestId !== task.requestId ? '' : latest.text
+          const humanTexts = [currentMessage, task.intent]
+          // Legacy/simple plans can omit routing. Preserve a clear direct request
+          // for a sole producer; the controller scopes multi-role requests per step.
+          const singleName = !current && changedSteps.length === 1
+            ? directAgentRequest(currentMessage) ?? directAgentRequest(task.intent) : undefined
+          for (const item of changedSteps) {
+            const previous = current?.find(old => old.id === item.id)?.routing?.requestedAgentId
+            const role = item.review?.length ? 'review' : 'work'
+            const named = item.routing?.requestedAgentId ?? previous ?? singleName
+            if (named && named !== previous && !(previous ? [currentMessage] : humanTexts)
+              .some(text => confirmsAgentRequest(named, text, item.routing?.requestQuote, role))) {
+              throw new Error('点名需要引用本任务真人对该执行者的明确指派。自动选人请填写工作标签。')
+            }
+            if (item.routing || named) {
+              item.routing = { ...(item.routing?.workTags?.length && { workTags: item.routing.workTags }),
+                ...(named && { requestedAgentId: named }) }
+            }
+          }
+          if (!current) {
+            const latestNames = requestedAgents(currentMessage)
+            const names = latestNames.length ? latestNames : requestedAgents(task.intent)
+            const boundNames = new Set(changedSteps.map(item => item.routing?.requestedAgentId))
+            const unbound = names.filter(id => !boundNames.has(id))
+            if (unbound.length) throw new Error(`请在真人点名的对应步骤填写 routing.requestedAgentId 和 requestQuote：${unbound.join('、')}。其他步骤按各自的工作要求选人。`)
+          }
+        }
+        // Full plan replacements can rename a step. Keep the user's assignment
+        // attached to the same deliverable or review when its logical ID changes.
+        if (args.steps && current) {
+          const retained = new Set(args.steps.map(item => item.id))
+          for (const old of current) {
+            const named = old.routing?.requestedAgentId
+            if (!named || retained.has(old.id)) continue
+            const replacement = args.steps.find(item => !current.some(prior => prior.id === item.id)
+              && (old.review?.length
+                ? item.review?.some(ref => old.review!.some(prior => prior.key === ref.key))
+                : !item.review?.length && item.outputs.some(output => old.outputs.some(prior =>
+                  (prior.filename && prior.filename === output.filename) || prior.key === output.key))))
+            if (replacement && !replacement.routing?.requestedAgentId) {
+              throw new Error(`交付步骤 ${old.title} 已由真人点名 ${named}。沿用原步骤 ID，或在替换步骤上保留对应点名。`)
+            }
+          }
         }
         const edits = args.edit && new Map(args.edit.steps.map(item => [item.id, item]))
         if (edits && edits.size !== args.edit!.steps.length) throw new Error('同一局部改动中的步骤标识重复。')
@@ -1543,10 +1610,27 @@ export class OfficeHost {
         return this.describe(task)
       }),
       tool('work_reassign', '只改派一个尚未认领、尚未提交、已确认失败或取消的步骤。传图中的实际步骤版本 ID；有账本尝试时同时传尝试 ID。已经提交且运行未确认的步骤应先对账。', z.object({
-        jid: jidSchema, revision, stepId: short, attemptId: short.optional(), executor, reason: short,
-      }).strict(), async ({ jid, revision, ...args }) => {
-        await this.scoped(agent, jid)
-        const changed = await this.engine.reassignStep(jid, revision, args)
+        jid: jidSchema, revision, stepId: short, attemptId: short.optional(), executor, reason: short, requestQuote: short.optional(),
+      }).strict(), async ({ jid, revision, requestQuote, ...args }) => {
+        const task = await this.scoped(agent, jid)
+        let requestedAgentId: string | undefined
+        let releaseRequestedAgent: true | undefined
+        if (requestQuote) {
+          const { latest, log } = await this.human(agent)
+          requestedAgentId = args.executor.kind === 'dsh' ? 'native' : args.executor.agentId
+          const target = task.steps.find(step => step.id === args.stepId)
+          const role = target?.spec.review?.length ? 'review' : 'work'
+          const messages = [latest.text, ...(latest.answers ?? []).flatMap(answer => answer.values)]
+          if (log.pending && log.pending.requestId !== task.requestId) throw new Error('另一项交办仍待确认。')
+          if (messages.some(text => text.trim() === requestQuote.trim()) &&
+            /^(?:好[，, ]*)?(?:可以换人|允许换人|同意换人|取消点名|解除点名|改为自动选人|换人吧|换个人)(?:[，, ]*(?:你来选|你决定|按能力选|自动选人))?[。！!]?$/u.test(requestQuote.trim())) {
+            requestedAgentId = undefined
+            releaseRequestedAgent = true
+          } else if (!requestedAgentId || !messages.some(text => confirmsAgentRequest(requestedAgentId!, text, requestQuote, role))) {
+            throw new Error('请引用真人本次改派或允许换人的原话。')
+          }
+        }
+        const changed = await this.engine.reassignStep(jid, revision, { ...args, requestedAgentId, releaseRequestedAgent })
         this.track(agent, jid)
         return this.describe(changed)
       }),
