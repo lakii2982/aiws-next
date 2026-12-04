@@ -1,3 +1,5 @@
+import type { ActualRun, Attempt, CoverageFinding, OfficeTask, OfficeWorkVersion, PlanVersion, StepSpec } from '../office/engine.ts'
+
 /** Only the user-visible projection crosses the desktop transport. */
 export type TaskSnapshot = { sessionId: string } & (
   | { state: 'unbound' }
@@ -6,17 +8,14 @@ export type TaskSnapshot = { sessionId: string } & (
   | { state: 'bound'; task: FlowTask }
 )
 
-export interface FlowTask {
-  id: string
-  projectId: string
+export interface FlowTask extends Pick<OfficeTask, 'id' | 'projectId' | 'revision'> {
   projectName?: string
   title: string
-  revision: number
   phase: string
   waiting?: string
   planRevision?: number
   planReason?: string
-  planHistory: { revision: number; reason?: string; stepIds: string[] }[]
+  planHistory: (Pick<PlanVersion, 'revision' | 'stepIds'> & { reason?: string })[]
   materials: FlowMaterial[]
   steps: FlowStep[]
   workResults?: FlowWorkResult[]
@@ -34,11 +33,7 @@ export interface FlowWorkResult {
   history?: FlowWorkVersion[]
 }
 
-export interface FlowEvidence {
-  covered: string[]
-  evidence: string[]
-  pending: string[]
-}
+export type FlowEvidence = Pick<OfficeWorkVersion, 'covered' | 'evidence' | 'pending'>
 
 export interface FlowWorkVersion extends FlowEvidence {
   id: string
@@ -74,15 +69,12 @@ export interface FlowFile {
   path?: string
 }
 
-export interface FlowStep {
-  id: string
-  title: string
+export interface FlowStep extends Pick<StepSpec, 'id' | 'title' | 'dependencies'> {
   role: string
   state: string
   requestedAgentId?: string
   plannedAgent: string
   requested?: FlowRunConfiguration
-  dependencies: string[]
   checkpointDependencies?: string[]
   inputs: { name: string; version?: string; state?: string }[]
   attempts: FlowAttempt[]
@@ -93,43 +85,33 @@ export interface FlowStep {
   instruction?: string
 }
 
-export interface FlowAttempt {
+type AttemptRecord = Partial<Pick<Attempt,
+  'claimedAt' | 'submittedAt' | 'acceptedAt' | 'observedAt' | 'endedAt' |
+  'sourceReadIssues' | 'troubleshooting' | 'reason' | 'summary'
+>>
+
+export interface FlowAttempt extends AttemptRecord, Partial<Pick<ActualRun, 'runId' | 'startedAt'>> {
   selectionReason?: string
   routeReason?: string
   id: string
   state: string
-  runId?: string
   agent?: string
   protocol?: string
   requested?: FlowRunConfiguration
   actualConfig?: FlowRunConfiguration
-  claimedAt?: string
-  submittedAt?: string
-  acceptedAt?: string
-  startedAt?: string
-  observedAt?: string
-  sourceReadIssues?: { sourceId: string; viewId: string; offset: number; at: string; code: string; message: string; mismatches?: number; retryAfterMs?: number }[]
-  endedAt?: string
   cancelable?: boolean
-  reason?: string
-  summary?: string
-  troubleshooting?: { error: string; recovery: string; impact: string }[]
   files: FlowFile[]
   checkpoints?: FlowCheckpoint[]
   review?: {
     verdict: string
     version?: string
     issues: { item: string; evidence?: string; action?: string }[]
-    coverage?: { scope: string; findings: { versionId: string; locator: string }[]; gaps?: string[] }[]
+    coverage?: (Pick<CoverageFinding, 'findings' | 'gaps'> & { scope: string })[]
   }
 }
 
-export interface FlowRunConfiguration {
+export interface FlowRunConfiguration extends Partial<Pick<ActualRun, 'agentId' | 'modelProvider' | 'model' | 'reasoningEffort'>> {
   adapter?: 'dsh' | 'bridge'
-  agentId?: string
-  modelProvider?: string
-  model?: string
-  reasoningEffort?: string
   evidence?: string
   verifiedAt?: string
   verificationStage?: 'before_prompt'
